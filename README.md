@@ -62,7 +62,11 @@ export const mediumPosts = [
 - Sitemap and robots are enabled via `astro.config.mjs` and `public/robots.txt`.
 
 ## Deployment
-This site is static and can be hosted on any static host (e.g., GitHub Pages, Cloudflare Pages, Netlify, S3).
+The site is static and is hosted on Google Cloud Storage behind the shared HTTPS load balancer in the `qubere-demo` GCP project.
+
+- **Deploys:** every merge to `main` runs `cloudbuild.yaml` (via the `rachitlohani-site-deploy` Cloud Build trigger): `npm ci && npm run build`, sync `dist/` to the bucket, invalidate the CDN. It is independent of the Qubere app pipelines.
+- **One-time setup:** `infra/gcp/provision.sh` (bucket, backend bucket, certificate, host rules, http→https redirect, deploy service account), then `infra/gcp/trigger.sh`. Both are idempotent. See the comments at the top of each for prerequisites.
+- **Manual deploy:** `gcloud builds submit . --project=qubere-demo --config=cloudbuild.yaml --substitutions=_SITE_BUCKET=qubere-demo-rachitlohani-site --gcs-source-staging-dir=gs://qubere-demo-rachitlohani-site-build-src/source --service-account=projects/qubere-demo/serviceAccounts/rachitlohani-site-deployer@qubere-demo.iam.gserviceaccount.com` (stages source in a dedicated bucket, not the shared Cloud Build one).
 
 ## Troubleshooting
 - If `npm install` fails with Astro/MDX peer dependency errors, ensure Astro 5 is installed (see `package.json`).
