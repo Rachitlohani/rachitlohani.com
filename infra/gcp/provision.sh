@@ -31,11 +31,22 @@ exists gcloud storage buckets describe "gs://${BUCKET}" --project="${PROJECT}" |
 gcloud storage buckets update "gs://${BUCKET}" --project="${PROJECT}" \
   --web-main-page-suffix=index.html --public-access-prevention
 
+# --- build-source bucket: where `gcloud builds submit` stages source for manual deploys ---
+SRC_BUCKET="${SITE_SRC_BUCKET:-${BUCKET}-build-src}"
+exists gcloud storage buckets describe "gs://${SRC_BUCKET}" --project="${PROJECT}" ||
+  gcloud storage buckets create "gs://${SRC_BUCKET}" --project="${PROJECT}" \
+    --location=US --uniform-bucket-level-access --public-access-prevention
+
 # --- deploy identity: write this bucket + invalidate the CDN, nothing else --
 exists gcloud iam service-accounts describe "${DEPLOYER_EMAIL}" --project="${PROJECT}" ||
   gcloud iam service-accounts create "${DEPLOYER}" --project="${PROJECT}" \
     --display-name="rachitlohani.com site deployer"
 gcloud storage buckets add-iam-policy-binding "gs://${BUCKET}" --project="${PROJECT}" \
+  --member="serviceAccount:${DEPLOYER_EMAIL}" --role=roles/storage.objectAdmin >/dev/null
+# rsync also needs storage.buckets.get, which objectAdmin lacks.
+gcloud storage buckets add-iam-policy-binding "gs://${BUCKET}" --project="${PROJECT}" \
+  --member="serviceAccount:${DEPLOYER_EMAIL}" --role=roles/storage.legacyBucketWriter >/dev/null
+gcloud storage buckets add-iam-policy-binding "gs://${SRC_BUCKET}" --project="${PROJECT}" \
   --member="serviceAccount:${DEPLOYER_EMAIL}" --role=roles/storage.objectAdmin >/dev/null
 gcloud projects add-iam-policy-binding "${PROJECT}" \
   --member="serviceAccount:${DEPLOYER_EMAIL}" --role=roles/logging.logWriter --condition=None >/dev/null
