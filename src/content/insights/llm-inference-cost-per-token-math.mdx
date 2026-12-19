@@ -1,0 +1,134 @@
+---
+title: "LLM Inference Cost per Token: The Math That Decides Your AI Margins"
+seoTitle: "LLM Inference Cost per Token Math: Prefill, Decode, KV Cache and Batching"
+description: "LLM inference cost per token is not one number. The prefill/decode split, KV cache size, and batching crossover decide whether your AI feature makes money."
+pubDate: 2026-12-19
+tags: ["ai", "llm", "inference", "math", "saas", "systems"]
+draft: false
+---
+
+LLM inference cost per token looks like a pricing-table lookup. It is not. It is the output of a small set of physical quantities — model size, memory bandwidth, batch size, context length, and queue utilization — and two products paying the same per-token list price can have unit economics that differ by an order of magnitude because of how their workloads sit on those variables.
+
+I have spent twenty-plus years building product and platform organizations, most recently as CTO at Paylocity and Chief Product and Technology Officer at e2open, and I now build [Qubere](https://qubere.ai), AI software for customs brokers. Customs work is a useful stress test for inference economics: the inputs are long, ugly documents — commercial invoices, packing lists, tariff text, agency messages — and the outputs are short, structured, and must be right. That shape, long-in and short-out, is exactly where naive per-token thinking misleads you. So let me do the math properly, the way I think about it when deciding what we run, where we run it, and what we can charge.
+
+## Why is LLM inference cost per token not a single number?
+
+Because a transformer does two different jobs, and they have opposite cost structures.
+
+**Prefill** processes your prompt. All prompt tokens are known up front, so the model processes them in parallel as large matrix multiplications. Prefill is compute-bound: the GPU's arithmetic units are the bottleneck.
+
+**Decode** generates output one token at a time. Each new token depends on the previous one, so there is no parallelism across time. For each generated token, the model must stream essentially all of its weights from GPU memory (HBM) through the compute units. At small batch sizes, decode is memory-bandwidth-bound: the arithmetic units sit mostly idle, waiting for weights to arrive.
+
+The standard approximation for the arithmetic in a forward pass is:
+
+```
+FLOPs per token  ≈  2 × N          (N = parameter count)
+```
+
+Two FLOPs per parameter per token — one multiply, one add. That holds for both phases. What differs is how many bytes you must move to do those FLOPs, and that ratio, FLOPs per byte, is called arithmetic intensity. It is the single most important number in inference economics.
+
+## How fast can decode possibly go? A worked example
+
+Take a 70-billion-parameter model in FP16, two bytes per parameter:
+
+```
+Weights            = 70e9 params × 2 bytes      = 140 GB
+FLOPs per token    = 2 × 70e9                   = 140 GFLOP
+H100 HBM bandwidth ≈ 3 TB/s
+H100 FP16 compute  ≈ 989 TFLOPS (dense, peak)
+```
+
+The weights do not fit on one 80 GB H100, so say we shard across two. Aggregate bandwidth is roughly 6 TB/s. Decoding one sequence at a time, every token requires reading the full 140 GB of weights:
+
+```
+Time per token (bandwidth floor) = 140 GB / 6 TB/s ≈ 23 ms
+Throughput                       ≈ 43 tokens/second
+Compute actually used            = 140 GFLOP / 23 ms ≈ 6 TFLOPS
+```
+
+Six TFLOPS out of roughly 2,000 TFLOPS of peak across the two cards. You are using about 0.3% of the arithmetic you paid for. That is not a software bug; it is the physics of autoregressive generation at batch size one. Anyone quoting you a per-token cost without telling you the batch size is quoting you a number with the most important variable hidden.
+
+## Batching is where the money is: the crossover point
+
+Batching fixes this by amortizing the weight read across sequences. Decode a batch of B sequences together and you still read the 140 GB of weights once per step, but you produce B tokens and do B times the arithmetic:
+
+```
+FLOPs per decode step   = 2 × N × B
+Bytes read per step     = 2 × N        (FP16 weights, ignoring KV cache)
+Arithmetic intensity    = B  FLOP/byte
+```
+
+The GPU's ridge point — the intensity at which it stops being bandwidth-bound and becomes compute-bound — is peak FLOPs divided by bandwidth:
+
+```
+Ridge point (H100, FP16) = 989e12 / 3e12 ≈ 330 FLOP/byte
+```
+
+So, in this simplified model, you need a batch around B ≈ 330 before decode becomes compute-bound in FP16. Below that, adding sequences to the batch is nearly free throughput: going from batch 1 to batch 32 costs you almost nothing in step latency and multiplies tokens per second by roughly 32. Above the crossover, every additional sequence adds real compute time, and latency per token starts growing linearly with B.
+
+Three qualifications keep this honest. First, quantization moves the crossover: FP8 weights halve the bytes read, which doubles arithmetic intensity at the same batch — but FP8 peak FLOPs also roughly double, so the ridge point moves too. What quantization reliably buys you is half the weight-read time, which is the binding constraint at small batch. Second, the KV cache (below) adds memory reads that grow with context length, so real crossover batches are smaller than 330, especially for long contexts. Third, attention compute grows with context, which the 2N approximation ignores.
+
+The builder's translation: **your cost per token is mostly a decision about how much latency you are willing to trade for batch size.** Interactive chat wants the first token fast and cannot wait to accumulate a batch. Offline document processing can wait seconds to assemble a large batch and run at a fraction of the unit cost. Same model, same hardware, radically different economics — decided by a product choice, not a pricing page.
+
+## The KV cache: why context length taxes every token
+
+During decode, each sequence carries a key-value cache: for every layer, the keys and values of all previous tokens, so they are not recomputed. Its size per token is:
+
+```
+KV bytes per token = 2 × layers × KV heads × head dim × bytes per element
+```
+
+For a Llama-3-70B-shaped architecture — 80 layers, 8 KV heads (grouped-query attention), head dimension 128, FP16:
+
+```
+KV per token = 2 × 80 × 8 × 128 × 2 bytes = 327,680 bytes ≈ 320 KB
+8K context   ≈ 2.6 GB per sequence
+32K context  ≈ 10.5 GB per sequence
+```
+
+Two consequences. First, capacity: on two H100s you have 160 GB total, 140 GB of weights, and about 20 GB left for KV cache. At 8K context that is roughly seven concurrent sequences — nowhere near the batch of 330 the compute math wants. This is why grouped-query attention, KV-cache quantization, and paged attention (treating the cache like virtual memory, in blocks) matter commercially, not just academically: they directly raise the achievable batch, which directly lowers cost per token.
+
+Second, bandwidth: every decode step reads each sequence's entire KV cache to compute attention. At 32K context, that is 10.5 GB read per token per sequence, on top of the amortized weight read. Long context does not just cost more at prefill; it makes every generated token slower and more expensive, forever, for that sequence. When a vendor charges more for long-context tiers, this is the physical reason.
+
+## Prefill math, and why long-in/short-out workloads are different
+
+Prefill of a P-token prompt costs roughly 2 × N × P FLOPs, done as big parallel matrix multiplies, so it can actually approach compute-bound efficiency. For our 70B model and a 10,000-token document packet:
+
+```
+Prefill FLOPs = 2 × 70e9 × 10,000 = 1.4e15 FLOPs
+At 50% of 2× H100 peak (~1e15 FLOP/s effective): ≈ 1.4 seconds
+```
+
+Plus an attention term that grows quadratically in P, which is why very long prompts get disproportionately slow. Still, the asymmetry is the point: 10,000 input tokens might take ~1.4 seconds of compute-bound work, while 200 output tokens at batch 1 take 200 × 23 ms ≈ 4.6 seconds of bandwidth-bound work. The short output costs more wall-clock than the long input. This is why API pricing charges output tokens several times more than input tokens, and why prompt caching — reusing the KV cache for a repeated prefix, such as a fixed system prompt or a retrieved regulation that many requests share — is such a large lever: it converts repeated prefill into a memory read.
+
+How we think about this at Qubere: a customs entry workflow is prefill-heavy. Say you're classifying line items from an invoice against tariff text. The document packet and the regulatory context are thousands of tokens; the answer is a structured record — a classification, a duty rate, a rationale — maybe a few hundred tokens. The economics push you toward three design choices. Cache the stable prefix (instructions, schema, the relevant tariff chapter) so you pay prefill for it once, not per line item. Batch the line items, because they are independent and nobody needs any single one in 200 milliseconds — that moves you up the batching curve toward the crossover. And route: use a smaller, cheaper model for extraction, and reserve the large model for the judgment calls, with an evaluation harness deciding where the boundary sits. None of that is visible if you model cost as "tokens times list price." All of it falls out of the physics above.
+
+## Queueing: the utilization trap in serving costs
+
+There is one more piece of math that bites AI products, and it is older than transformers. If requests arrive at rate λ and your serving stack completes them at rate μ, utilization is ρ = λ/μ. In the simplest queueing model (M/M/1), mean response time is:
+
+```
+Mean latency = service time / (1 − ρ)
+ρ = 0.5  →  2× service time
+ρ = 0.8  →  5×
+ρ = 0.9  →  10×
+ρ = 0.99 →  100×
+```
+
+Real LLM serving is not M/M/1 — service times vary enormously with prompt and output length, which makes tails worse, not better — but the shape is universal: latency explodes as utilization approaches 1. So you cannot run a latency-sensitive AI feature at 95% GPU utilization and keep your p99. You provision headroom, and that headroom is a real multiplier on cost per token that never appears in a FLOPs calculation. Batching interacts with this too: continuous batching, admitting new sequences as others finish, is precisely the technique that keeps utilization high without making every request wait for the slowest member of a fixed batch.
+
+The practical rule I use: model your serving cost at the utilization your latency SLO actually permits — often 50–70% for interactive work — not at the utilization in the benchmark. The gap between those two numbers is where a lot of AI gross-margin surprises live.
+
+## What this means if you are building an AI SaaS product
+
+Pull the threads together and per-token cost decomposes into decisions you control:
+
+- **Workload shape.** Long-in/short-out favors prompt caching and batching. Long-out interactive generation is bandwidth-bound and expensive per token no matter what; price it accordingly.
+- **Batching budget.** Every millisecond of latency you can spend accumulating a batch buys throughput nearly for free, up to the crossover. Offline and near-line workflows should almost always be batched aggressively.
+- **Context discipline.** Every token you stuff into context taxes prefill once and decode on every step via KV reads. Retrieval that returns 2K relevant tokens beats dumping 32K "just in case," on cost and usually on accuracy too.
+- **Model routing.** A model 10× smaller has roughly 10× less weight traffic per decode step. If an eval shows the small model handles 80% of cases, blended cost falls by nearly that factor on those cases. Evals are a cost technology, not just a quality technology.
+- **Utilization honesty.** Cost per token at your SLO-constrained utilization is the only number that belongs in a pricing model.
+
+This is the same systems thinking I have written about in [how I approach AI product systems](/insights/rachit-lohani-ai-product-systems) and in [product team strategy](/insights/rachit-lohani-product-team-strategy): the model is one component, and the economics live in the system around it. If you want the longer version of where I have done this work, that is on [my about page](/about).
+
+The headline for founders: do not ask "what does a token cost?" Ask "what is my arithmetic intensity, my batch size, my KV footprint, and my utilization?" Those four numbers, which you can compute on a napkin with the formulas above, will tell you whether your AI feature has SaaS margins or is a very sophisticated way to resell GPU bandwidth at a loss.
