@@ -41,7 +41,7 @@ gcloud projects add-iam-policy-binding "${PROJECT}" \
   --member="serviceAccount:${DEPLOYER_EMAIL}" --role=roles/logging.logWriter --condition=None >/dev/null
 exists gcloud iam roles describe cdnInvalidator --project="${PROJECT}" ||
   gcloud iam roles create cdnInvalidator --project="${PROJECT}" \
-    --title="CDN cache invalidator" --permissions=compute.urlMaps.invalidateCache
+    --title="CDN cache invalidator" --permissions=compute.urlMaps.invalidateCache --quiet
 gcloud projects add-iam-policy-binding "${PROJECT}" \
   --member="serviceAccount:${DEPLOYER_EMAIL}" \
   --role="projects/${PROJECT}/roles/cdnInvalidator" --condition=None >/dev/null
