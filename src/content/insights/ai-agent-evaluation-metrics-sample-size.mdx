@@ -1,0 +1,121 @@
+---
+title: "AI Agent Evaluation Metrics: How Many Test Cases Before You Believe the Score?"
+seoTitle: "AI Agent Evaluation Metrics and Eval Sample Size: Confidence Intervals, Paired Tests and Power"
+description: "AI agent evaluation metrics need sample-size math: confidence intervals, paired tests, and power decide whether a 3-point eval gain is real or noise."
+pubDate: 2026-12-20
+tags: ["ai", "agents", "evals", "math", "llm", "systems"]
+draft: false
+---
+
+AI agent evaluation metrics are usually reported as if they were measurements. "The new prompt is at 88%. The old one was at 85%." That sentence sounds like a fact. Statistically, it is closer to a rumor until you know how many tasks were run, whether both versions saw the same tasks, how noisy the grader is, and how many other metrics someone checked before choosing that one to celebrate.
+
+I build AI software for customs brokers at Qubere, where an agent's output is often a structured decision over long, messy documents: classify this, extract that, flag the discrepancy, cite the rule. In that world, a three-point improvement is not academic. It can be the difference between a workflow a broker trusts and one they route around. It can also be pure sampling noise wearing a lab coat. The math below is how I think about telling those two apart — before we ship, before we route traffic, and before we spend money chasing a gain that was never there.
+
+## What does an 85% agent eval score actually mean?
+
+Start with the simplest case. You run an agent on `n` tasks. It passes a fraction `p_hat` of them. If the tasks are a representative sample from the distribution you care about, and each outcome is pass/fail, then the standard error of that estimate is:
+
+```text
+SE(p_hat) = sqrt(p * (1 - p) / n)
+```
+
+Say the true pass rate is around 85% and you ran 200 tasks, passing 170. Then:
+
+```text
+SE = sqrt(0.85 * 0.15 / 200) = sqrt(0.0006375) ≈ 0.0252
+95% margin ≈ 1.96 * 0.0252 ≈ 0.0495
+```
+
+Your "85%" is really "85% ± about 5 points." A Wilson score interval — the interval you should actually use for proportions, because it behaves near 0% and 100% where the normal approximation breaks — puts 170/200 at roughly **79.4% to 89.3%**. That is the honest statement. A competitor, a new model, or last week's prompt sitting at 88% on a similar-sized set has not beaten you. It has drawn a slightly luckier sample, or you have drawn a slightly unluckier one. You cannot tell which, and that is the point.
+
+The sample size needed for a given margin `e` around a pass rate `p` is:
+
+```text
+n ≈ z^2 * p * (1 - p) / e^2        (z = 1.96 for 95% confidence)
+```
+
+At `p = 0.85`, that gives a table every AI team should tape to the wall:
+
+```text
+Margin of error    Tasks needed
+±5 points          ~196
+±3 points          ~545
+±2 points          ~1,225
+±1 point           ~4,898
+```
+
+Notice the cruelty of the square: halving the margin costs four times the tasks. Going from "roughly right" to "precisely right" is not a linear budget decision. This is also why eval design is an economics problem, not just a statistics problem — the same discipline I applied to [LLM inference cost per token](/insights/llm-inference-cost-per-token-math) applies here, because every eval task is inference you pay for, plus grading you pay for, plus the human review you pay for when the grader is unsure.
+
+## How many tasks to detect a real 3-point improvement?
+
+Estimating one score is the easy problem. The decision you actually face is comparative: is version B better than version A? Suppose A passes 85% and B passes 88%, and you want 80% power — an 80% chance of detecting that difference if it is real — at the usual 5% significance level. If A and B were run on *different* task sets, the standard two-proportion calculation needs roughly:
+
+```text
+n per version ≈ 2,036 tasks
+```
+
+Over four thousand task runs to certify a three-point gain. Most teams do not have that, so they do something worse: they run 200 tasks, see 85 vs. 88, and ship on vibes. With 200 tasks per version, a true three-point difference will frequently look like zero, or negative, or like a miraculous eight points. The eval is not lying. It is just too small to answer the question being asked of it.
+
+There are three honest ways out: accept wider uncertainty and make reversible decisions, spend the money on more tasks, or design the comparison so each task carries more information. The third is where the leverage is.
+
+## Why paired evals beat bigger evals
+
+Run both versions on the *same* tasks. Now each task produces one of four outcomes: both pass, both fail, only A passes, only B passes. The first two categories tell you about task difficulty. Only the disagreements — the discordant pairs — tell you about the difference. This is McNemar's test, from 1947, and it is the single most underused tool in LLM evaluation.
+
+Here is the intuition with numbers. Suppose B is genuinely three points better, and the versions disagree on 11% of tasks: B alone passes 7%, A alone passes 4%. The paired sample size for 80% power is approximately:
+
+```text
+n ≈ (z_alpha + z_beta)^2 * (p01 + p10) / (p01 - p10)^2
+  = (1.96 + 0.84)^2 * 0.11 / 0.03^2
+  ≈ 959 tasks
+```
+
+Less than half the unpaired requirement — and that is with a fairly noisy 11% disagreement rate. If the versions are more alike, disagreeing on only 5% of tasks while still differing by three points net (4% vs. 1%), the requirement falls to about 436 tasks. Pairing removes task-difficulty variance from the comparison, and task difficulty is usually the largest variance component in an eval set. Easy tasks everyone passes and impossible tasks everyone fails were inflating your uncertainty while telling you nothing about the change you made.
+
+Two practical consequences follow. First, always store per-task outcomes, not just aggregate scores; without them, pairing is impossible after the fact. Second, report the discordant counts, not just the delta. "88 vs. 85, on 1,000 shared tasks, with 70 gains and 40 regressions" is a claim a reader can evaluate. "Up three points" is marketing.
+
+This is also how I think about routing decisions. When we move traffic between models — the subject of [our LLM router and multi-provider cost optimization](/insights/llm-router-multi-provider-cost-optimization) — the question is never just which model scored higher in the abstract. It is whether, on the same work, one model's gains over another exceed its regressions by enough, on enough tasks, to justify the cost and latency difference. Paired outcomes are the unit of evidence; aggregate leaderboards are not.
+
+## Pass@k is not reliability: the metric your users feel
+
+Agent metrics have a second trap. Benchmarks often report pass@k: the probability that at least one of `k` attempts succeeds. Production users experience the opposite quantity: the probability that the attempt they got — the only one — succeeds, and if the agent runs a multi-step workflow, that every step succeeds. Call that pass^k, all `k` attempts or steps correct.
+
+If a single run succeeds with probability 0.90 and runs were independent:
+
+```text
+pass@5  = 1 - (1 - 0.90)^5 = 0.99999   (at least one success in five tries)
+pass^5  = 0.90^5           = 0.590     (all five succeed)
+```
+
+Same agent, same underlying reliability: 99.999% on the benchmark slide, 59% in the workflow where five steps must all land. Neither number is dishonest, but only one of them describes what a customer feels. For a five-step agent to complete the full workflow 90% of the time, each step needs to succeed about 98% of the time, since `0.98^5 ≈ 0.904`. That is a brutal and clarifying target, and it is why verification loops, retries with checks, and human-in-the-loop escalation at the uncertain step matter more than squeezing another point of raw model quality. Independence is also a generous assumption: steps that share a misread document or a wrong retrieved rule fail together, so real pass^k is often worse than the product suggests. Measure end-to-end task success, not just step success, and report both.
+
+## The grader is part of the measurement
+
+Everything above assumed the pass/fail label is truth. With an LLM judge, it is another noisy measurement stacked on top. Suppose your judge has 95% sensitivity (it accepts 95% of truly correct outputs) and 90% specificity (it rejects 90% of truly wrong ones). Then an observed pass rate is a compressed version of the truth:
+
+```text
+observed = sensitivity * p + (1 - specificity) * (1 - p)
+         = 0.95p + 0.10(1 - p) = 0.10 + 0.85p
+```
+
+A true improvement from 85% to 88% shows up as an observed improvement of only `0.85 * 3 = 2.55` points. The judge attenuates every real difference by the factor `(sensitivity + specificity - 1)`, here 0.85, and because sample size scales with the inverse square of the effect you are trying to detect, your required task count inflates by `1 / 0.85^2 ≈ 1.38` — 38% more tasks for the same power, purely from grader noise. Worse, if the judge's errors correlate with the change you made — a new prompt that produces longer, more confident-sounding answers that the judge rewards — the bias does not average out at any sample size. You get a very precise estimate of the wrong quantity.
+
+The defenses are unglamorous. Prefer deterministic checks wherever the task allows them: schema validity, exact field matches, arithmetic recomputation, citation presence. Reserve judges for genuinely judgment-shaped criteria, calibrate them against a human-labeled set, and re-measure sensitivity and specificity when the judge model or rubric changes. And keep a frozen, human-verified holdout that no prompt iteration ever touches, because the moment you tune against a set, its scores stop estimating generalization and start estimating your tuning effort.
+
+## How many metrics did you check before celebrating?
+
+One more multiplier. If you track 20 metrics and ship when any of them improves "significantly" at the 5% level, the probability that at least one shows a false improvement, even if nothing changed, is:
+
+```text
+1 - (1 - 0.05)^20 = 1 - 0.95^20 ≈ 0.64
+```
+
+A 64% chance of a phantom win somewhere on the dashboard. The same inflation happens over time: checking the eval after every prompt tweak and stopping when it looks good is sequential peeking, and it quietly converts your 5% false-alarm rate into something far larger. The fixes are standard and cheap: decide the primary metric before the experiment, treat the rest as diagnostics, and if you must look repeatedly, use a stricter threshold or a proper sequential test. A dashboard with forty green arrows is not forty improvements. It is what randomness looks like when you only frame the wins.
+
+## How I put this together in practice
+
+The design I keep coming back to, for agent work where errors are expensive, looks like this. A frozen set of representative tasks, stratified by the categories that matter — document type, difficulty, the failure modes we have actually seen — because an average can hide a regression in the one stratum a customer cares about. Both versions run on identical tasks, per-task outcomes stored, deterministic checks first and calibrated judges second. The report is the paired delta with its discordant counts and a confidence interval, plus end-to-end pass^k-style completion, plus cost and latency per successful task — because a three-point gain bought at double the inference spend is a pricing decision, not a quality decision. Correction feedback from real usage becomes new eval tasks, but it enters through the frozen-set process, with a holdout the feedback loop cannot contaminate.
+
+None of this requires exotic statistics. Wilson intervals date to 1927 and McNemar's test to 1947; both predate the transformer by generations. What it requires is deciding, before the run, what difference would change your decision, and then sizing the eval to see that difference — or admitting it cannot, and deciding on other grounds with eyes open. The teams that get AI agents into production and keep them there are rarely the ones with the cleverest prompts. They are the ones who know which of their numbers are measurements and which are rumors, and who refuse to ship on the rumors.
+
+If you want the broader context for how I think about building these systems, my [background and current work](/about) is the short version. The long version is this series: the math, shown, one decision at a time.
