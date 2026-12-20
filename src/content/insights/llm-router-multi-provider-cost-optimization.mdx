@@ -1,0 +1,149 @@
+---
+title: "Our LLM Router: Six Providers, One Score, 20% Lower Blended Cost"
+seoTitle: "LLM Router and Multi-Model Routing for LLM Cost Optimization"
+description: "How our multi-model LLM router moves traffic across six AI providers and their models, scoring correction rate, latency, tokens, and cost per task."
+pubDate: 2026-12-19
+tags: ["ai", "llm", "agents", "systems", "saas"]
+draft: false
+---
+
+Our LLM router is the least glamorous and most valuable piece of AI infrastructure we run at [Qubere](https://qubere.ai). It constantly moves traffic around six AI providers — Anthropic, Google Gemini, OpenAI, Mistral, DeepSeek, and Meta Llama through a hosting provider — and within each provider it moves traffic between their models, frontier tier down to fast tier, task by task. Nobody on the team picks a model for a workload anymore. The router does, continuously, from evidence.
+
+Last week the traffic was heavily skewed toward Google. That was not a strategy decision anyone made in a meeting. It was the scoreboard: Gemini models kept winning on the combination we actually care about — how often a human has to correct the output, how long the task takes, how many tokens it burns, and what it costs per completed task. The result across the whole system: blended cost down about 20%, and time per decision down about 10%. We have been genuinely impressed by Google's offering, and the router found that before our opinions did.
+
+This is a case study of how the router works: the scoring math, the two-level routing, what drove the Google skew, and the failure modes we guard against. Illustrative numbers, shaped like what our router sees, to make the mechanics concrete.
+
+## Why build a multi-model LLM router at all?
+
+Because no single provider wins on all four signals at once, and the winner changes by task type and over time.
+
+Our workloads are document-heavy: commercial invoices, packing lists, tariff text, agency messages in; short, structured, must-be-right decisions out. That shape — long-in, short-out — is exactly where per-token pricing misleads, which I worked through in [LLM inference cost per token: the math that decides your AI margins](/insights/llm-inference-cost-per-token-math). A model that is cheapest per token can be the most expensive per correct decision if it needs more retries, emits more tokens, or gets corrected by a human more often. A frontier model can be worth every cent on a hard classification and pure waste on extracting a date from a clean invoice.
+
+Providers also move under you. Prices change. Models get silently updated. Latency profiles shift with their capacity. A hard-coded model choice is a bet that today's leaderboard holds for a year. A router turns that bet into a measurement problem, and measurement problems are solvable.
+
+## What signals does the router score?
+
+Four signals, per task type, per model:
+
+1. **Correction feedback.** Two sources. User feedback: when a broker or operator corrects, rejects, or edits a model output in the product, that is a labeled failure for the model that produced it. Test feedback: our offline eval suites — golden document sets with known answers — run continuously against every candidate model, so we get correction-equivalent signal even on traffic a model is not currently serving.
+2. **Time to process.** Wall-clock latency per task, tracked at p50 and p95, because a decision that arrives after the human has moved on has negative value.
+3. **Tokens to process.** Input plus output tokens per task. Two models given the same document do not consume the same tokens — verbosity, reasoning length, and format discipline differ, and tokens are money and latency.
+4. **Cost per task.** Not cost per token: the actual billed cost of completing the task, retries included.
+
+## The scoring function: expected cost per correct decision
+
+The core quantity is not cost per task. It is expected cost per *correct* decision. If a model costs `c` per task and a fraction `r` of its outputs get corrected, then each correct decision effectively costs:
+
+```
+E[cost per correct decision] = c / (1 - r)
+```
+
+That one division changes rankings. A model at half the price with double the correction rate is not cheaper; it is the same price with more human cleanup attached. And human cleanup is the expensive part — a correction is not just a failed task, it is a professional's minutes, which dwarf token costs.
+
+Latency enters as a penalty term, because time per decision is a product feature. Our score for model `m` on task type `t` is roughly:
+
+```
+score(m, t) = c(m,t) / (1 - r(m,t))  +  lambda(t) * p95_latency(m,t)
+```
+
+where `lambda(t)` converts seconds into dollars for that task type — high for interactive tasks where a broker is waiting on screen, near zero for overnight batch work. Tokens are already inside `c`, but we track them separately because token count is the leading indicator: a model whose token consumption creeps up after a silent update shows it in tokens before it shows in the invoice.
+
+### A worked example
+
+Say the task is extracting structured fields from a commercial invoice. Illustrative numbers for three candidate models:
+
+| Model tier | Cost / task | Correction rate | p95 latency | c / (1 − r) |
+|---|---|---|---|---|
+| Gemini fast tier | $0.011 | 6.0% | 2.1s | $0.0117 |
+| Anthropic mid tier | $0.019 | 3.5% | 3.4s | $0.0197 |
+| DeepSeek fast tier | $0.006 | 11.0% | 2.8s | $0.0067 |
+
+On raw cost per correct decision, the cheapest model wins by a lot. But corrections are not free: if a human correction costs even $0.50 of professional time, the true expected cost is `c + r * $0.50`, which gives $0.041, $0.037, and $0.061 respectively — and now the mid-tier model with the lowest correction rate wins. That is the whole game: the right ranking depends on what a correction costs you, and most teams never write that number down. We did, per task type, and the router optimizes against it.
+
+### Exploration: the router has to keep learning
+
+A router that only exploits its current scores goes blind. Models improve, prices drop, and a model that lost in October might win in December — but if it gets zero traffic, its score never updates. So we explore: a small fraction of traffic is deliberately routed to non-winning models, weighted by uncertainty, in the spirit of Thompson sampling — each model's score is treated as a distribution, not a point, and we sample from it. Models we know less about get explored more; models that keep losing get explored less, but never zero. The offline eval suites do the same job without touching production traffic, and the two signals cross-check each other.
+
+## Two-level routing: provider, then model
+
+Routing happens at two levels. First the provider, then the model within the provider, matched to task difficulty:
+
+- **Frontier tier** for hard, ambiguous, high-stakes decisions — the ones where a correction is expensive and the document is genuinely difficult.
+- **Mid tier** for the bulk of structured extraction and classification.
+- **Fast tier** for high-volume, low-ambiguity work: format checks, simple extractions, routing decisions themselves.
+
+The difficulty estimate comes from the task and the document — page count, scan quality, how many fields, whether the eval suite says this document class is error-prone. Easy tasks never see a frontier model. Hard tasks escalate automatically when a cheaper model's confidence signals look bad. This within-provider movement matters as much as the across-provider movement: a large share of our cost reduction came not from switching providers but from stopping frontier models from doing fast-tier work.
+
+## Last week: why traffic skewed to Google
+
+Here is the illustrative shape of last week's traffic share by provider:
+
+<svg viewBox="0 0 640 260" width="100%" role="img" aria-label="Bar chart of illustrative traffic share by provider last week: Google Gemini 46 percent, Anthropic 21, OpenAI 15, DeepSeek 8, Mistral 6, Meta Llama 4">
+  <text x="0" y="18" fill="currentColor" fontSize="14" fontWeight="bold">Traffic share by provider, last week (illustrative)</text>
+  <g fontSize="13" fill="currentColor">
+    <text x="0" y="52">Google Gemini</text><rect x="140" y="40" width="414" height="18" fill="#4c8dff"/><text x="562" y="54">46%</text>
+    <text x="0" y="84">Anthropic</text><rect x="140" y="72" width="189" height="18" fill="#8a8f98"/><text x="337" y="86">21%</text>
+    <text x="0" y="116">OpenAI</text><rect x="140" y="104" width="135" height="18" fill="#8a8f98"/><text x="283" y="118">15%</text>
+    <text x="0" y="148">DeepSeek</text><rect x="140" y="136" width="72" height="18" fill="#8a8f98"/><text x="220" y="150">8%</text>
+    <text x="0" y="180">Mistral</text><rect x="140" y="168" width="54" height="18" fill="#8a8f98"/><text x="202" y="182">6%</text>
+    <text x="0" y="212">Meta Llama</text><rect x="140" y="200" width="36" height="18" fill="#8a8f98"/><text x="184" y="214">4%</text>
+  </g>
+</svg>
+
+What drove it: on our document-heavy task types, Gemini models combined a strong correction rate with low tokens per task and fast time to process, so their expected cost per correct decision — the score above — kept beating the field. Not on every task: Anthropic held share on the hardest reasoning-heavy decisions, OpenAI on specific structured-output work, and the open-weight and lower-cost providers kept winning the high-volume, low-ambiguity tiers where their correction rates are good enough and their cost per task is hard to beat. But the center of gravity moved, and it moved because the measurements said so.
+
+A comparison across the six providers on the four signals, illustrative and averaged across our task mix:
+
+| Provider | Correction feedback | Time to process | Tokens / task | Cost / task | Where it wins for us |
+|---|---|---|---|---|---|
+| Google Gemini | Strong | Fast | Low | Low | Document-heavy extraction and classification at volume |
+| Anthropic | Strongest on hard tasks | Moderate | Moderate | Higher | Ambiguous, reasoning-heavy decisions |
+| OpenAI | Strong | Moderate | Moderate | Moderate | Structured output, tool-heavy agent steps |
+| DeepSeek | Weaker | Moderate | Low | Lowest | High-volume, low-ambiguity tiers |
+| Mistral | Moderate | Fast | Low | Low | Fast-tier work, latency-sensitive paths |
+| Meta Llama (hosted) | Moderate | Fast | Low | Low | Predictable batch workloads |
+
+Read that table the way the router does: there is no column where one provider dominates, which is precisely why the routing layer earns its keep.
+
+## The results: blended cost down 20%, time per decision down 10%
+
+Across the system, letting the router move traffic to wherever the score was best brought our blended cost down about 20% and reduced time per decision by about 10%. The trend shape over recent weeks, indexed to 100 at the start:
+
+<svg viewBox="0 0 640 280" width="100%" role="img" aria-label="Line chart, illustrative: blended cost index falling from 100 to 80 and time per decision index falling from 100 to 90 over eight weeks">
+  <text x="0" y="18" fill="currentColor" fontSize="14" fontWeight="bold">Blended cost and time per decision, indexed (illustrative)</text>
+  <line x1="50" y1="40" x2="50" y2="230" stroke="currentColor" strokeOpacity="0.3"/>
+  <line x1="50" y1="230" x2="610" y2="230" stroke="currentColor" strokeOpacity="0.3"/>
+  <g fontSize="12" fill="currentColor">
+    <text x="8" y="48">100</text>
+    <text x="14" y="138">90</text>
+    <text x="14" y="228">80</text>
+    <text x="50" y="252">W1</text><text x="130" y="252">W2</text><text x="210" y="252">W3</text><text x="290" y="252">W4</text>
+    <text x="370" y="252">W5</text><text x="450" y="252">W6</text><text x="530" y="252">W7</text><text x="590" y="252">W8</text>
+  </g>
+  <polyline points="60,45 140,62 220,78 300,98 380,118 460,140 540,158 600,175" fill="none" stroke="#4c8dff" strokeWidth="3"/>
+  <polyline points="60,45 140,55 220,66 300,78 380,92 460,105 540,118 600,130" fill="none" stroke="#e08a3c" strokeWidth="3"/>
+  <g fontSize="13" fill="currentColor">
+    <rect x="380" y="196" width="14" height="4" fill="#4c8dff"/><text x="402" y="202">Blended cost index → 80 (−20%)</text>
+    <rect x="380" y="216" width="14" height="4" fill="#e08a3c"/><text x="402" y="222">Time per decision index → 90 (−10%)</text>
+  </g>
+</svg>
+
+Two things worth noting. First, the gains compounded rather than arriving in one jump: each week the router had better estimates, explored a little less wastefully, and shifted a little more traffic to the current winners. Second, cost and latency improved together, which surprises people who think of it as a tradeoff. It is not, when the starting point is a frontier model doing fast-tier work slowly and expensively. Moving work to the right-sized model is faster *and* cheaper; the tradeoff only appears at the frontier of the frontier.
+
+## Failure modes and guardrails
+
+A router is a feedback system, and feedback systems fail in characteristic ways. The ones we design against:
+
+- **Provider outages and degradation.** Every task type has a fallback chain across providers. If latency or error rates breach thresholds, traffic drains to the next-best score automatically. Six providers is also six independent failure domains, which is the point.
+- **Silent model changes.** Providers update models behind stable names. Token counts and correction rates are our canaries: a step change in either, on unchanged traffic mix, triggers re-evaluation before the router fully trusts the new behavior.
+- **Feedback loops and starvation.** If the router sends a model only easy tasks, its correction rate looks great and it gets harder tasks it cannot handle — or the reverse death spiral. Scores are computed per task type and difficulty band, exploration never goes to zero, and offline evals give every model the same test regardless of production share.
+- **Eval drift.** Golden sets age. Documents change, regulations change, and an eval suite that no longer resembles production quietly optimizes the router for the wrong world. User corrections are the ground truth that keeps the evals honest; when the two disagree, we believe the users and fix the suite.
+- **Over-rotation.** Chasing last week's winner too hard concentrates risk. We cap any single provider's share per task type, so a bad week at one provider is an inconvenience, not an outage. Last week's Google skew was heavy, and it was still inside the caps.
+
+## What we would do next
+
+Three things. First, per-document difficulty prediction good enough to route before the first token is spent, rather than escalating after a weak first pass. Second, bringing the correction-cost term — what a human fix actually costs, per task type — under the same continuous measurement as everything else, instead of estimating it quarterly. Third, extending the same scoring discipline from model choice to prompt and retrieval configuration: those are also just arms in the bandit, and they move correction rates as much as model swaps do.
+
+The broader lesson for anyone building AI into a SaaS product: model selection is not a decision, it is a control loop. Write down what a correction costs you, score expected cost per correct decision instead of cost per token, explore enough to keep learning, and let the traffic follow the evidence. Last week the evidence pointed at Google, and our blended cost fell 20% because we listened. Next month it may point somewhere else. The router will know before we do, and that is exactly what it is for.
+
+More on how I think about building AI systems is on the [about page](/about).
