@@ -1,0 +1,125 @@
+---
+title: "GPU Cluster Sizing for LLM Inference: Why 10 Requests per Second Can Justify 12 H100s"
+seoTitle: "GPU Cluster Sizing for LLM Inference: Tokens, Little's Law, Replicas and Headroom"
+description: "GPU cluster sizing for LLM inference starts with tokens, not requests: Little's law, KV cache, replica math and queueing headroom, worked end to end."
+pubDate: 2026-12-21
+tags: ["ai", "llm", "inference", "systems", "math"]
+draft: false
+---
+
+GPU cluster sizing for LLM inference goes wrong the moment you size it in requests per second. Requests are not the unit of work. Tokens are — and, more precisely, two very different kinds of token work that stress two different parts of the GPU. I get asked about our own footprint at Qubere — a small 12-node cluster, one H100 SXM per node, air-cooled at roughly 15 kW all-in, inference-first with fine-tuning and evals on spare capacity — and the follow-up is always the same: peak load is only about 10 requests a second, so why twelve H100s? This essay is the arithmetic behind that answer. It is also, I would argue, the arithmetic anyone sizing an inference cluster should do before they sign a purchase order or a cloud commitment.
+
+One framing note before the numbers. The workload I work through below — an illustrative 10,000 input tokens and 200 output tokens per request — is a labeled example, not a measured average. Document-heavy workloads like ours (a long document in, a structured answer out) live in that neighborhood, but your mileage will differ, and the point of showing the math is that you can substitute your own token counts and get your own answer.
+
+## Why is requests per second the wrong unit for GPU sizing?
+
+A request that carries 500 input tokens and returns 50 is a rounding error. A request that carries 50,000 input tokens and returns 2,000 is a small batch job. Both count as "one request" in a load balancer dashboard. The GPU does not care about your dashboard; it cares about two phases with opposite bottlenecks.
+
+**Prefill** processes the input tokens. It is compute-bound: every input token runs through every parameter of the model. The standard approximation for transformer compute is about 2 FLOPs per parameter per token for the forward pass (the multiply-add), plus attention terms that grow with sequence length. So prefill FLOPs per request are roughly:
+
+```text
+prefill FLOPs ≈ 2 * N_params * input_tokens
+```
+
+For a 70B-class model and 10,000 input tokens, that is 2 * 70e9 * 10,000 = 1.4e15 FLOPs — 1.4 petaFLOPs — for a single request's input. At 10 requests per second, if every request hit a 70B model cold, you would need 14 petaFLOPs per second of sustained compute just for prefill. Twelve H100s deliver roughly 12 * 989 TFLOPS ≈ 11.9 petaFLOPS of theoretical BF16 peak, and real serving runs at a fraction of peak. The conclusion is not "buy more GPUs." The conclusion is that the naive design — every request, biggest model, no reuse — is infeasible at almost any budget, and the interesting engineering is in not doing that: routing most requests to smaller models, caching shared prefixes so repeated document context is not re-prefilled, and reserving the large model for the requests that actually need it. That is exactly the design space I described in [our LLM router and multi-provider cost optimization](/insights/llm-router-multi-provider-cost-optimization) — the router is not an optimization on top of the cluster, it is what makes the cluster size sane.
+
+**Decode** generates output tokens one step at a time. It is memory-bandwidth-bound: each decode step must stream the model weights from HBM, and the arithmetic per byte is tiny. A 70B model in FP16 is about 140 GB of weights. An H100's HBM3 bandwidth is roughly 3 TB/s, so one replica's absolute ceiling is about 3,000 / 140 ≈ 21 decode steps per second if it does nothing but read weights — before KV cache reads, overhead, and inefficiency. Batching is what rescues you: one weight-streaming pass can advance 50 sequences at once, so throughput scales with batch size while per-token latency for each user is set by the step rate. Prefill wants FLOPs; decode wants bandwidth and batch. A cluster sized on "requests per second" sees neither.
+
+## How many requests are actually in flight? Little's law
+
+The second piece of math is concurrency, and it is embarrassingly simple. Little's law says the average number of items in a system equals arrival rate times average time in the system:
+
+```text
+L = lambda * W
+```
+
+At lambda = 10 requests/sec and a 5-second average end-to-end latency — unremarkable when a request reads a long document and writes a structured answer — L = 50 requests concurrently in flight. Not 10. Fifty sequences, each holding state on a GPU, each expecting its next token on a human timescale.
+
+That state is the KV cache, and it is where memory sizing bites. For a 70B-class model with grouped-query attention — say 80 layers, 8 KV heads, head dimension 128, FP16 cache — the cache per token is:
+
+```text
+bytes/token = 2 (K and V) * layers * kv_heads * head_dim * 2 bytes
+            = 2 * 80 * 8 * 128 * 2
+            = 327,680 bytes  ≈ 0.33 MB per token
+```
+
+A 10,000-token context therefore carries about 3.3 GB of KV cache per request, and 50 concurrent requests carry roughly 164 GB of cache — more than the model weights themselves. This is why "the model fits on the GPU" is never the right question. The question is whether weights plus cache for your target concurrency fit, with room for activations and fragmentation. It is also why quantization decisions are really capacity decisions: FP8 weights halve the 140 GB to ~70 GB and hand the difference to KV cache, which is concurrency, which is throughput. I worked through the cost side of that trade in [LLM inference cost per token](/insights/llm-inference-cost-per-token-math); the sizing side is the same equation read from the other end.
+
+## How many GPUs does one replica take, and how many replicas do you need?
+
+Replica sizing is a division problem with three terms: weights, cache, headroom.
+
+```text
+GPUs per replica = ceil((weights + KV cache at target concurrency) / usable HBM per GPU)
+replicas         = ceil(peak token demand / (per-replica throughput * target utilization)) + redundancy
+```
+
+Run it for the 70B example. FP16 weights are ~140 GB. One 80 GB H100 cannot hold them; two can, with 160 GB total and only ~20 GB left for cache — at 0.33 MB/token, that is roughly 60,000 cached tokens across all concurrent sequences, which our illustrative workload exhausts with six requests. Four GPUs per replica gives 320 GB, ~180 GB of cache room, and comfortable concurrency. So a 70B FP16 replica is a 2-GPU minimum and a 4-GPU comfort zone; FP8 roughly halves both numbers. Twelve GPUs is therefore three comfortable 70B replicas, or — the configuration that actually makes sense — a mix: a couple of large-model replicas plus several single-GPU smaller models that absorb the bulk of routed traffic at a fraction of the cost per token.
+
+The redundancy term matters more than people admit. With one GPU per node, losing a node loses one replica, not the service — but only if you sized for N+1 rather than exactly N. A cluster that needs all twelve GPUs to meet peak has an availability story that ends at the first hardware fault, driver hang, or rolling deploy. Deployments alone argue for headroom: you cannot drain and upgrade a replica you cannot spare.
+
+## Why does sizing for 90% utilization destroy latency?
+
+Because queueing is nonlinear, and the nonlinearity is brutal. For a simple queue, mean waiting time scales with the utilization factor:
+
+```text
+wait multiplier ≈ rho / (1 - rho)        rho = utilization
+```
+
+```text
+rho = 0.50  ->  multiplier 1.0
+rho = 0.70  ->  multiplier 2.3
+rho = 0.80  ->  multiplier 4.0
+rho = 0.90  ->  multiplier 9.0
+rho = 0.95  ->  multiplier 19.0
+```
+
+Real inference serving is not a textbook M/M/1 queue — continuous batching, variable sequence lengths, and prefill/decode interference all bend the curve — but Kingman's formula tells you the direction survives: waiting grows with utilization *and* with variability, and LLM workloads have variability in spades. A single 50K-token document arriving in a burst does to your p99 what a traffic accident does to a highway running at 95% capacity. Sizing for roughly 60–70% utilization at peak is not waste; it is the difference between latency that stays flat under burst and latency that multiplies by an order of magnitude exactly when your users are watching. The GPUs that look idle on an average-utilization chart are the ones buying your p99. This is also why peak, not average, is the sizing input: a cluster sized for the daily mean is a cluster that queues every morning.
+
+There is a corollary for cost accounting. If you size for peak at 65% utilization, your effective cost per token is roughly 1 / (0.65 * average-to-peak ratio) times the naive full-utilization number. Teams that quote inference costs from saturated benchmarks and then act surprised at the invoice have usually forgotten this factor — or forgotten that evals, retries, and guardrail passes are also inference, a point I made from the measurement side in [AI agent evaluation metrics and sample size](/insights/ai-agent-evaluation-metrics-sample-size).
+
+## When does air cooling stop working and liquid become necessary?
+
+Cooling is a density question, and the threshold is a number, not a vibe. Air cooling in a well-run facility handles roughly 35–40 kW per rack; above that, you cannot move enough air through the rack at acceptable fan power and noise, and liquid stops being optional. Our arithmetic:
+
+```text
+GPU power:      12 * 700 W (H100 SXM TDP) ≈ 8.4 kW
+All-in rack:    ~12–15 kW with hosts, networking, fans
+Air ceiling:    ~35–40 kW per rack
+```
+
+At ~15 kW we are at well under half the air ceiling, so liquid would buy density we do not need at the cost of plumbing, leak risk, and service complexity. Contrast a GB200 NVL72-class rack at ~120 kW: there is no air-cooled version of that rack, full stop. Liquid's real wins — density and PUE around 1.1 versus 1.4–1.5 for air — are decisive at training-cluster scale and mostly irrelevant at twelve nodes. The general rule I would hand a builder: if your rack is under ~40 kW, air-cool it and spend the complexity budget on software; if your roadmap takes you past that per rack, design for liquid from the start, because retrofitting cooling is retrofitting the building.
+
+## Can a 12-GPU inference cluster also train?
+
+Fine-tune, yes. Pretrain, no — and the math for both is short.
+
+Full fine-tuning memory is dominated not by weights but by optimizer state. With Adam in mixed precision, budget roughly 16 bytes per parameter across weights, gradients, master weights, and the two moment buffers:
+
+```text
+70B full fine-tune:  70e9 * 16 bytes ≈ 1.12 TB   (vs. 960 GB aggregate HBM, not pooled)
+32B full fine-tune:  32e9 * 16 bytes ≈ 512 GB    (feasible sharded, interconnect-bound)
+LoRA on 70B:         frozen base + small adapters — fits comfortably
+```
+
+So LoRA and full fine-tuning of mid-size models, plus evals, embeddings, and batch data processing, are exactly what spare capacity is for. Pretraining is a different universe. Chinchilla-style scaling puts a 70B model at roughly 20 tokens per parameter, or 1.4 trillion tokens, and training compute at about 6 * N * D FLOPs:
+
+```text
+6 * 70e9 * 1.4e12 ≈ 5.9e23 FLOPs
+at 12 H100s, ~40% MFU:  ~4.7e15 FLOP/s  ->  ~1.2e8 seconds  ≈ 4 years
+```
+
+Four years, assuming nothing breaks and nobody serves a single inference request meanwhile. Nobody credible claims frontier pretraining on twelve GPUs, and claiming it invites the right follow-up question. The operating rule that makes the dual use work is preemption: inference preempts training automatically, always. Training jobs checkpoint and yield; peak traffic never waits behind a fine-tune. Spare capacity is only spare if it can be reclaimed in seconds.
+
+## What is the actual sizing procedure?
+
+Compressed into the order I would do it:
+
+1. **Measure tokens, not requests.** Distribution of input and output tokens per request at peak — mean and tail, because the tail sizes your cache.
+2. **Split prefill and decode.** Prefill FLOPs from 2 * N * input_tokens; decode steps from HBM bandwidth over weight bytes. The binding constraint differs by model size and workload shape.
+3. **Get concurrency from Little's law.** L = lambda * W at peak arrival rate and target latency. That number, times cache bytes per token, is your KV budget.
+4. **Size replicas on weights + cache**, not weights alone. Then count replicas at 60–70% peak utilization, plus one for redundancy and deploys.
+5. **Check the rack, not just the cluster.** Total kilowatts against the ~40 kW air ceiling decides your cooling before any vendor conversation.
+6. **Assign the leftovers deliberately.** Fine-tuning, evals, and batch on preemptible spare capacity; pretraining is not on the menu and pretending otherwise corrupts every other number.
+
+Twelve H100s for 10 requests a second sounds like overkill only until you run the token math: 50 requests in flight, hundreds of gigabytes of KV cache, replicas that take two to four GPUs each, queueing that punishes high utilization nonlinearly, and a redundancy term that keeps a node failure from becoming an outage. The cluster is not sized for the request rate. It is sized for the tokens, the concurrency, the tail, and the failure case — which is to say, it is sized for the workload as it actually is. That, more than any particular GPU count, is the transferable lesson: in inference infrastructure, the dashboard metric and the physical metric are rarely the same number, and you should always size for the physical one.
