@@ -1,0 +1,113 @@
+---
+title: "How We Reduce LLM Inference Cost and Training Cost: Cheap, Ingenious Levers"
+seoTitle: "Reduce LLM Inference Cost: Caching, Routing, Quantization, LoRA and Other Cheap Levers"
+description: "How to reduce LLM inference cost and training cost with cheap, ingenious levers: prompt caching, model cascades, quantization, batching, LoRA, spot capacity."
+pubDate: 2026-12-21
+tags: ["ai", "llm", "inference", "systems", "saas"]
+draft: false
+---
+
+The fastest way to reduce LLM inference cost is rarely a bigger discount negotiation. It is a stack of cheap, slightly ingenious levers — prompt caching, model cascades, quantization, batching, token discipline — each of which shaves a factor, and factors multiply. The same is true on the training side: LoRA instead of full fine-tuning, data pruning instead of more data, spot capacity instead of on-demand. This is the playbook we work from at Qubere, with the math for each lever and the risk that comes with it.
+
+One framing note: the saving ranges below are typical ranges from published practice, and the worked examples use illustrative numbers, shaped like what we see, to make the mechanics concrete. Your mileage depends on workload shape. I have written separately about [the physics of cost per token](/insights/llm-inference-cost-per-token-math), [our multi-provider router](/insights/llm-router-multi-provider-cost-optimization), and [sizing the cluster itself](/insights/gpu-cluster-sizing-llm-inference). This essay is the lever list.
+
+## How do you reduce LLM inference cost without losing quality?
+
+Start from the cost equation. For one task:
+
+```text
+cost per task = (input tokens x input price)
+              + (output tokens x output price)
+              + (correction rate x cost of a human correction)
+```
+
+Every lever attacks one term. Caching and context compression attack input tokens. Structured output attacks output tokens. Cascades and routing attack the price you pay per token by changing which model does the work. Quantization and batching attack the hardware cost underneath the price. And the third term — corrections — is the one most teams forget to price, which is how "cheap" models end up expensive.
+
+### 1. Prompt caching: stop paying full price for the same prefix
+
+Most production prompts share a long, stable prefix: system instructions, tool schemas, few-shot examples, a retrieved policy document. Providers now cache that prefix and bill cached input tokens at a fraction of the fresh price — commonly around 10–25% of the uncached rate. The math is simple and brutal:
+
+```text
+effective input price = price x [(1 - hit rate) + hit rate x cache discount]
+```
+
+Worked example, illustrative: a task with 10,000 input tokens, of which 8,000 are a stable prefix, at $3 per million input tokens. Uncached: 10,000 x $3 / 1e6 = $0.030 per task. With an 80% prefix hit at a 90% cache discount: fresh 2,000 tokens cost $0.006, cached 8,000 cost $0.0024, total $0.0084 — a 72% cut in input cost for rearranging your prompt so the stable part comes first and the variable part comes last.
+
+The ingenious part is prompt architecture: put everything that changes (timestamps, user IDs, the actual document) after everything that doesn't. One stray timestamp at the top of the system prompt silently destroys your hit rate. Measure hit rate per task type; if it is below 50% on a document-heavy workload, your prompt layout is the bug.
+
+Caching now buys throughput, not just price. Google just changed Gemini 4 Neon's rate-limit accounting so cached input tokens count at 0.1x toward tokens-per-minute limits on paid tiers — effective TPM = uncached tokens + 0.1 x cached tokens, applied automatically, no code changes, and no change to token pricing. Run the numbers on a cache-heavy workload: if 90% of your input is a stable cached prefix, your TPM consumption falls to 0.10 + 0.09 = 0.19 of what it was, roughly 5.3x more effective input throughput under the same quota. That matters for cost indirectly but really: fewer 429s at peak means fewer retries, less client-side throttling headroom to hold in reserve, and no need to buy your way into a higher tier just to survive a traffic spike. If you enforce your own client-side TPM ceiling from the old accounting, raise it — you are throttling yourself against a limit that no longer exists.
+
+### 2. Model cascades: cheap model first, escalate on doubt
+
+Route every task to a small, fast model first. Escalate to the frontier model only when a confidence signal says the small model's answer is likely wrong — low logprob margin, failed schema validation, disagreement between two cheap samples, a verifier score below threshold. Expected cost:
+
+```text
+E[cost] = cost_small + P(escalate) x cost_frontier
+```
+
+Worked example, illustrative: frontier model $0.05 per task, small model $0.004, escalation rate 15%. Expected cost = 0.004 + 0.15 x 0.05 = $0.0115 per task — a 77% saving against frontier-everything, at quality close to the frontier model if the escalation signal is honest. The whole game is the signal. A cascade with a bad confidence estimate is just a small model with extra steps. This is the single-task version of the routing logic in [our router case study](/insights/llm-router-multi-provider-cost-optimization): score on expected cost per correct decision, not cost per token.
+
+### 3. Distillation: bake the frontier model into a small one
+
+If a task type is stable and high-volume — classification, extraction, routing decisions — use the frontier model to label a few thousand examples, then fine-tune a small open model on them. The small model runs at a tiny fraction of the per-task cost, on your own GPUs, with no per-token bill. Break-even is usually quick: labeling 10,000 examples at $0.05 is $500 once; serving them thereafter at near-zero marginal cost pays that back within the first hundred thousand tasks. Risk: the student inherits the teacher's errors and goes stale as the task drifts. Keep a frontier-model audit sample running against the distilled model's output so drift shows up in a dashboard, not in a customer complaint.
+
+### 4. Quantization: fewer bits, same brain (mostly)
+
+Decode is memory-bandwidth-bound: every generated token streams the model's weights from HBM. Halve the bytes per weight and you roughly halve the decode time and double the models that fit per GPU. FP16 to FP8 is close to free quality-wise on modern hardware. INT8 is usually safe. INT4 (AWQ, GPTQ) cuts memory 4x against FP16 — a 70B model drops from ~140 GB to ~35 GB and fits on one H100 — with small, task-dependent quality loss that you must measure on your own evals, not trust from a leaderboard. KV cache quantization is the quieter cousin: the cache, not the weights, is what limits batch size at long context, and FP8 KV cache roughly doubles the sequences you can hold.
+
+### 5. Batching and continuous batching: fill the GPU you already paid for
+
+At batch size 1, decode uses a few percent of an H100's compute; you are paying for bandwidth and wasting arithmetic. Batch B sequences and the weight read serves B tokens — arithmetic intensity scales with B, and throughput per GPU climbs until you approach the hardware ridge point (a few hundred FLOP/byte on H100). Continuous batching — admitting new sequences as others finish, instead of waiting for the whole batch — is what serving engines like vLLM and SGLang do for you, and it is typically worth 2–5x throughput against naive serving. The tradeoff is latency: bigger batches, longer waits. For offline work there is no tradeoff at all, which brings us to the next lever.
+
+### 6. Batch APIs and off-peak capacity: sell your latency, buy a discount
+
+If nobody is waiting — backfills, evals, document processing, nightly enrichment — do not pay interactive prices. Provider batch APIs commonly discount around 50% for completion within hours. Self-hosted, the same logic says run batch inference on spot or preemptible GPUs at 60–80% below on-demand, with checkpointing so a preemption costs minutes, not the job. The ingenious version: treat your own cluster's idle night hours as free inventory. Inference-first scheduling with batch work scavenging spare capacity is how a small cluster does the work of a bigger one.
+
+### 7. Token discipline: the cheapest token is the one you never send
+
+Output tokens usually cost 3–5x input tokens, so constrain them: structured outputs (JSON schema) instead of prose the parser then throws away, max-token caps per task type, "answer with the code only" instructions. On the input side, retrieve the three relevant pages instead of stuffing the whole document; compress conversation history into a summary instead of resending it; deduplicate retrieved chunks. A 30% context cut is a 30% input-cost cut and a latency cut, every request, forever. Speculative decoding belongs in this family too: a small draft model proposes several tokens, the big model verifies them in one pass — 1.5–2.5x decode speedup when acceptance rates are high, at the cost of serving complexity.
+
+### 8. Right-size replicas, respect headroom
+
+Utilization is a cost lever with a cliff. Queueing wait scales like rho / (1 − rho): at 70% utilization the multiplier is about 2.3, at 90% it is 9, at 95% it is 19. Running hotter saves GPUs and destroys p99. The cheap-and-ingenious answer is autoscaling replicas on queue depth, not CPU, plus separating interactive and batch pools so a backfill never queues behind a user. I worked through the sizing arithmetic in [the GPU cluster essay](/insights/gpu-cluster-sizing-llm-inference).
+
+## How do you make LLM training cheaper?
+
+Training cost has the same structure: most of the money is spent on parameters you did not need to train, data you did not need to read, and experiments that did not need to be big.
+
+### 9. LoRA and QLoRA: train 0.1% of the parameters
+
+Full fine-tuning a 70B model needs optimizer states, gradients, and weights — roughly 16 bytes per parameter with Adam in mixed precision, over a terabyte of GPU memory before activations. LoRA freezes the base model and trains low-rank adapter matrices. For a 70B model with rank-16 adapters on the attention and MLP projections, trainable parameters are on the order of tens of millions — around 0.05% of the model. QLoRA goes further: base model quantized to 4 bits (~35 GB for 70B), adapters trained on top, so a serious fine-tune fits on one or two H100s instead of a node of eight. Quality is close to full fine-tuning for most task adaptation; where it is not — teaching genuinely new knowledge or behavior far from the base distribution — you will see it in evals, and that is when full fine-tuning earns its cost.
+
+### 10. Gradient checkpointing, packing, mixed precision: the free multipliers
+
+Gradient checkpointing trades ~30% more compute for a large cut in activation memory, which often means a bigger batch or a smaller GPU count — net cheaper. Sequence packing (concatenating short examples into full-length sequences with proper attention masking) eliminates padding waste; on variable-length data, padding can be 30–50% of your tokens, all of them billed. Mixed precision (BF16/FP8) is table stakes. None of these change the model. All of them change the invoice.
+
+### 11. Data pruning: quality beats quantity, and quantity is what you pay for
+
+Deduplicate aggressively — near-duplicate examples teach little and cost full price. Prune examples the model already gets right with high confidence; they contribute near-zero gradient. A curated dataset a third the size frequently matches the full dataset, which is a 3x training-cost cut and a faster iteration loop. The same logic applies to labeling: use a teacher model to generate and label synthetic data, spend human labeling budget only on the ambiguous slice where the teacher disagrees with itself. Human labels are the most expensive tokens in the building; buy them where they change decisions.
+
+### 12. Small-model-first experimentation and honest early stopping
+
+Never debug a training recipe at full scale. Validate data, formatting, and hyperparameters on a 1–3B model at a few percent of the cost, then scale the winning recipe once. And stop runs on eval gates, not vibes: if the checkpoint at 40% of training is within noise of the projection for 100%, the remaining 60% is a donation to your cloud provider. Spot instances with frequent checkpointing apply here exactly as in batch inference — training is the most preemptible workload you own, so it should rarely pay on-demand prices.
+
+## The lever table
+
+| Lever | Typical saving | Cost / risk |
+|---|---|---|
+| Prompt caching | 50–90% of input cost | Prompt restructure; hit-rate monitoring |
+| Model cascade | 50–85% per task | Needs an honest confidence signal |
+| Distillation | 80–95% per task at volume | Staleness; audit sample required |
+| Quantization FP8/INT4 | 2–4x memory, faster decode | Measure quality on your evals |
+| Continuous batching | 2–5x throughput per GPU | Latency tradeoff at large batch |
+| Batch API / spot | ~50% API, 60–80% spot | Hours of latency; preemption handling |
+| Token discipline | 20–50% both sides | Prompt and retrieval engineering |
+| LoRA / QLoRA | 4–8x less GPU memory | Weaker for far-from-base behavior |
+| Data pruning / dedup | Up to ~3x training cost | Curation effort; watch coverage |
+| Small-model-first + early stop | 50–90% of experiment cost | Discipline; eval gates must be real |
+
+## In what order should you pull these levers?
+
+Cheapest first, and measure between steps. Token discipline and prompt caching are days of work and compound forever. Cascades and routing come next, because they change which model does the work — the biggest single factor available. Batch and spot discounts are a scheduling decision. Quantization, distillation, and LoRA are where self-hosting starts to beat API prices at volume. And underneath all of it, keep the correction term in the equation: a lever that saves 40% on tokens and doubles your correction rate has made you poorer, whatever the invoice says.
+
+That is the real lesson from running a router across providers and a small cluster of our own: cost optimization is not a negotiation, it is a control loop. Measure cost per correct decision, pull the cheapest lever that moves it, and repeat. The factors multiply, and so does the margin.
