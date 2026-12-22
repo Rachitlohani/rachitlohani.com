@@ -1,0 +1,93 @@
+---
+title: "RAG Chunking Strategy: The Math of Recall, Precision, and Context Budget"
+seoTitle: "RAG Chunking Strategy Math: Chunk Size, Overlap, Recall@k and Context Budget"
+description: "RAG chunking strategy is an optimization problem: chunk size and overlap trade recall against precision, signal dilution, and context cost. Here is the math."
+pubDate: 2026-12-22
+tags: ["ai", "llm", "math", "systems", "inference"]
+draft: false
+---
+
+A RAG chunking strategy is usually chosen by folklore: 512 tokens, 50 tokens of overlap, top-5 retrieval, ship it. Those numbers are not wrong, exactly. They are unpriced. Chunk size and overlap decide three things at once — whether the answer survives indexing intact, whether the retriever can find it, and how much irrelevant text you pay to put in front of the model on every query. That is an optimization problem with a measurable objective, and it deserves to be treated like one.
+
+I build AI software for customs brokers at Qubere, where retrieval runs over regulatory corpora: tariff schedules, rulings, regulations, guidance. In that world the answer to a question is often a short span — a sentence, a footnote, one line in a table — buried in a long document, and the cost of retrieving the wrong span is not a slightly worse chatbot reply. It is a confident answer grounded in the wrong rule. So I think about chunking the way I think about every other AI systems decision: write down the quantities, derive the trade-off, measure the parameters on your own corpus, and only then pick the number.
+
+## What chunk size actually controls
+
+Fix some notation. Let `C` be the chunk size in tokens, `o` the overlap between consecutive chunks, `k` the number of chunks you retrieve, and `s` the length of the span that actually answers the question. Four derived quantities matter:
+
+```text
+stride            = C - o                 (new tokens per chunk)
+chunks per doc    ≈ doc_tokens / (C - o)  (index size, embedding cost)
+context budget    B = k * C               (tokens sent to the model)
+signal fraction   ≈ s / B                 (share of context that is the answer)
+```
+
+Everything interesting about chunking is a tension between these. Small `C` raises the signal fraction and lets a fixed context budget cover more distinct places in the corpus, but risks cutting the answer span in half and stripping the context that makes it interpretable. Large `C` keeps spans intact and self-contained, but dilutes the embedding, wastes context budget on neighbors of the answer, and — this is underappreciated — makes each retrieved chunk a worse *unit of evidence*, because the model must find the relevant sentence inside a larger haystack you built for it.
+
+There is no universally right `C` because the optimum depends on `s`, and `s` is a property of your corpus and your questions, not of the embedding model. The first step in a serious chunking strategy is estimating the distribution of answer-span lengths. For regulatory text, say the typical decisive span is around 120 tokens — a rule plus its condition. That single number drives most of what follows. (The worked numbers below use it as an illustrative workload; measure your own.)
+
+## The boundary problem: overlap is insurance, priced in index size
+
+Start with the crudest failure mode. With no overlap, a span of length `s` placed at a random position crosses a chunk boundary with probability roughly:
+
+```text
+P(span is cut) ≈ (s - 1) / C
+```
+
+For `s = 120`: at `C = 256`, about 46% of answer spans are split across two chunks; at `C = 512`, about 23%; at `C = 1024`, about 12%. A cut span is not always fatal — either half may still retrieve, and if both halves land in the top-k the model can reassemble them — but you have converted a retrieval problem into a retrieval-*and*-reassembly problem, and the halves individually embed as weaker, more ambiguous text.
+
+Overlap is the standard insurance. With overlap `o`, any span of length `s <= o + 1` is guaranteed to appear intact in at least one chunk. That guarantee is the whole point, and it tells you how to size overlap: overlap should be set from the span-length distribution, not as a percentage of chunk size. If most decisive spans fit in 120 tokens, an overlap of 128 buys the guarantee; an overlap of 50 — the folklore number — buys a partial reduction in cut probability and no guarantee at all.
+
+Insurance is not free. Index size scales as `1 / (C - o)`, so moving from `C = 512, o = 0` to `C = 512, o = 128` multiplies your chunk count, embedding spend, and vector storage by `512 / 384 ≈ 1.33`. A third more index for the guarantee that spans up to ~129 tokens survive. Whether that is worth it depends on what a cut span costs you downstream — which is exactly the kind of question that should be answered with an eval, not a default. This is the same discipline as [AI agent evaluation metrics and sample size](/insights/ai-agent-evaluation-metrics-sample-size): decide what difference would change your decision, then measure at that resolution.
+
+One refinement matters in structured corpora: boundaries are not random if you chunk on structure. Splitting at headings, numbered paragraphs, table rows, and article boundaries makes `P(cut)` collapse for spans that respect the document's own units, which regulatory text mostly does. Structure-aware chunking is how you get the guarantee without paying the full overlap tax — chunk on the units the authors already gave you, then cap the maximum size.
+
+## Signal dilution: why big chunks embed worse
+
+The second force pushing toward smaller chunks is geometric. A chunk embedding is, loosely, an average of the meanings in the chunk. If the answer span occupies `s` of `C` tokens and the rest is topically adjacent but irrelevant text, the chunk vector points somewhere between "the answer" and "the neighborhood." A toy model makes the direction of the effect precise. Suppose the span contributes a unit vector `a`, the surrounding text contributes a roughly orthogonal unit vector `n`, and the chunk embedding is the token-weighted average:
+
+```text
+v = (s/C) * a + ((C - s)/C) * n
+cos(v, a) = (s/C) / sqrt( (s/C)^2 + ((C - s)/C)^2 )
+```
+
+With `s = 120`: at `C = 256`, cosine to the pure answer direction is about 0.66; at `C = 512`, about 0.29; at `C = 1024`, about 0.13. Real embedding models are not token averages — attention and training on retrieval objectives sharpen them considerably — so treat these as an upper bound on dilution, not a prediction. But the shape is real and it is why recall@k typically degrades as chunks grow: the query is asking for `a`, and you have indexed something that is mostly `n`. Every other chunk in the corpus whose neighborhood resembles your neighborhood becomes a competitor, and there are many neighborhoods.
+
+This is also the argument for decoupling the retrieval unit from the reading unit. Index small, precise chunks so the geometry works; then, once a chunk is retrieved, expand it to its parent section before showing it to the model, so the model gets the conditions, definitions, and exceptions that surround the span. Small-to-big retrieval, parent-document retrieval, sentence-window retrieval — the names vary, the principle is one: `C` for search and `C` for reading are different variables, and forcing them to be equal is a self-imposed constraint. The math above prices search; the reading side is priced by the context budget, which is next.
+
+## The context budget: top-k is a token decision, not a chunk decision
+
+Retrieval quality is usually reported as recall@k: the fraction of questions where an answering chunk appears in the top `k`. But the model does not consume `k`; it consumes `B = k * C` tokens, and you pay for those tokens on every query — the arithmetic from [LLM inference cost per token](/insights/llm-inference-cost-per-token-math) applies to retrieved context exactly as it applies to any other input. Comparing chunking strategies at fixed `k` is therefore rigged in favor of large chunks: `C = 1024, k = 8` spends 8,192 context tokens to beat `C = 256, k = 8` spending 2,048. The honest comparison holds `B` fixed and lets `k` float:
+
+```text
+C = 256,  k = 16  ->  B = 4,096 tokens, 16 distinct locations
+C = 512,  k = 8   ->  B = 4,096 tokens,  8 distinct locations
+C = 1024, k = 4   ->  B = 4,096 tokens,  4 distinct locations
+```
+
+At fixed budget, smaller chunks buy *coverage*: more independent draws from the corpus, which is what you want when you do not know which document holds the answer, or when the answer requires combining two rules from two places. Larger chunks buy *local completeness*: fewer, richer excerpts. Which one wins is an empirical property of your questions. Single-span lookup favors coverage. Questions whose answer is a rule plus its exception, stated three paragraphs apart, favor local completeness — or small-to-big expansion, which gets coverage at search time and completeness at read time, at the price of a larger `B` per hit.
+
+There is a second cost to a large `B` that is not on the invoice. In "Lost in the Middle: How Language Models Use Long Contexts" (Liu, Lin, Hewitt, Paranjape, Bevilacqua, Petroni, and Liang, arXiv 2023; [paper](https://ar5iv.labs.arxiv.org/html/2307.03172)), the authors place one answer-bearing passage among distractors and vary its position. Performance follows a U-shape — best when the answer is first or last, significantly worse in the middle — and in their hardest setting, a model given 20 retrieved documents scored *below* its closed-book score with no documents at all. Read that as a builder: retrieved context is not monotonically helpful. Past some point, each additional chunk is a distractor that can bury the answer, and ordering matters — put the highest-confidence evidence at the edges, not sorted politely by score into the middle. Reranking earns its keep here twice: it improves which chunks make the cut, and it lets you spend budget on fewer, better chunks instead of padding `k` to compensate for a weak first stage.
+
+## A worked comparison
+
+Put the pieces together for the illustrative regulatory workload: answer spans around 120 tokens, context budget 4,096 tokens, and three candidate strategies. The boundary numbers assume naive fixed-size chunking; structure-aware splitting improves all of them.
+
+```text
+Strategy          P(span cut)   Locations   Signal fraction   Index size
+C=256,  o=64      ~29%, no guarantee      16     120/4096 = 2.9%   1.00x baseline
+C=512,  o=128     ~0 guaranteed           8      120/4096 = 2.9%   0.50x
+C=1024, o=128     ~0 guaranteed           4      120/4096 = 2.9%   0.21x
+```
+
+Wait — the signal fraction is identical, because `B` is fixed. That is the insight the fixed-`k` comparison hides: at fixed budget, chunk size does not change how much of the context is answer; it changes how the *rest* is allocated. Small chunks spend the non-answer budget on other locations (more chances to include the right document, more distractors from elsewhere). Large chunks spend it on the answer's neighborhood (more local context, fewer chances). And the index-size column runs the other way: the `C = 256, o = 64` index has roughly `1/(256-64) = 1/192` chunks per token versus `1/(1024-128) = 1/896` — about 4.7x the vectors to embed, store, and search. (The `C = 256` row also cannot guarantee intact spans with only 64 tokens of overlap; raising overlap to 128 makes its index `1/128`, 7x the large-chunk index. Guarantees at small chunk sizes are expensive. That is a real trade-off, not a tuning detail.)
+
+So the decision reduces to three measurable quantities: the span-length distribution (sets overlap and the floor on `C`), recall at fixed token budget for each candidate (sets `C` and `k` jointly), and end-task accuracy as a function of `B` and ordering (sets how much budget is worth buying at all). None of these is knowable from a blog post — including this one. All three are knowable from a few hundred labeled questions against your own corpus, evaluated paired, the way I described for [agent evals](/insights/ai-agent-evaluation-metrics-sample-size). Teams that skip this and copy a chunk size from a tutorial are not saving time; they are deferring the measurement to production, where it arrives as unexplained wrong answers.
+
+## How we approach it, and what I would do in your place
+
+Our approach for regulatory retrieval follows the structure of the problem. Chunk on document structure first — articles, sections, numbered items — because the authors' units are the units answers live in. Index at a size small enough that embeddings stay sharp, expand to the parent unit for reading, rerank before spending context budget, and order evidence so the strongest material sits at the edges of the prompt. Hybrid retrieval matters more than any of these knobs in a corpus full of identifiers: exact codes, citation numbers, and defined terms are where dense embeddings are weakest and lexical search (BM25) is exact, so the two scores should be fused rather than choosing one religion. And every change to chunking is an eval-gated change, because chunking changes silently rewrite what the system can possibly know — a regression there does not look like a retrieval bug, it looks like the model getting dumber.
+
+If you are setting a chunking strategy today, the sequence I would defend is: estimate your answer-span lengths from real questions; set overlap from that distribution, or chunk on structure and skip most of the tax; compare candidates at fixed context-token budget, never fixed `k`; add a reranker before adding chunks; and measure end-task accuracy, not just recall, because the Lost in the Middle result says the two can move in opposite directions. The folklore numbers — 512 and 50 — might survive that process. But then they would be *your* numbers, derived from your corpus and your questions, and you would know exactly what each token of overlap is buying. In AI systems, that is most of the job: not finding the magic constant, but knowing which quantities the constant is trading off, and pricing the trade.
+
+For how this fits the rest of how I build — cost, routing, evaluation — the companion pieces are [LLM inference cost per token](/insights/llm-inference-cost-per-token-math), [our LLM router](/insights/llm-router-multi-provider-cost-optimization), and [how we reduce inference and training cost](/insights/reduce-llm-inference-and-training-cost). My [background](/about) is the short version of who is writing.
