@@ -1,0 +1,98 @@
+---
+title: "KV Cache Memory Calculation: How Attention Scales With Context Length"
+seoTitle: "KV Cache Memory Calculation: Bytes per Token, GQA, and Context Length"
+description: "KV cache memory calculation, worked end to end: bytes per token, why attention is quadratic in context length, and what that does to batch size and cost."
+pubDate: 2026-12-23
+tags: ["ai", "llm", "math", "systems", "inference"]
+draft: false
+---
+
+Every long-context feature request eventually collides with the same wall, and it is not the model's intelligence. It is memory. The KV cache memory calculation — how many bytes of GPU memory each token of context costs you, multiplied by context length, multiplied by concurrent requests — is the arithmetic that decides whether your 128K context window is a product feature or a press release. Attention scales quadratically with context length in compute and linearly in cache memory, and both scalings have constants large enough to matter at exactly the context lengths everyone now advertises.
+
+I build AI software for customs brokers at Qubere, where documents are long, regulatory text is longer, and the temptation is always to stuff more of both into the context window. So this is the calculation I want every engineer on my team to be able to do on a whiteboard before proposing that. It takes five minutes, it needs four numbers from the model config, and it will tell you more about your serving economics than any benchmark.
+
+## The KV cache memory calculation, from first principles
+
+Autoregressive decoding generates one token at a time. To avoid recomputing attention over the entire prefix for every new token, the serving system caches the key and value vectors of every token processed so far, in every layer. That cache is the KV cache, and its size is pure multiplication:
+
+```text
+KV bytes per token = 2 x layers x KV heads x head_dim x bytes per element
+                     ^ K and V
+
+KV cache per request = KV bytes per token x context length
+Total KV memory      = KV cache per request x concurrent requests
+```
+
+Four inputs: layer count, number of KV heads (not query heads — the distinction is the whole story of modern attention variants), head dimension, and numeric precision. Take a 70B-class model with grouped-query attention: 80 layers, 8 KV heads, head_dim 128, bf16 at 2 bytes per element.
+
+```text
+2 x 80 x 8 x 128 x 2 bytes = 327,680 bytes = 320 KiB per token
+
+ 8K context  ->   2.5 GiB per request
+32K context  ->  10.0 GiB per request
+128K context ->  40.0 GiB per request
+```
+
+Read that last line again. One request, at the advertised maximum context, carries 40 GiB of cache — half an 80 GB H100, before weights, activations, or fragmentation. The weights themselves are 140 GB in bf16, so this model is already sharded across GPUs; the cache shards with it, but the ratio is what matters: at long context, cache memory rivals weight memory, and unlike weights it is not shared between requests. Every concurrent user brings their own.
+
+A smaller model softens the constants, not the shape. An 8B-class model (32 layers, 8 KV heads, head_dim 128) costs 128 KiB per token, so a 32K request holds 4 GiB of cache. Put it on one 80 GB GPU: roughly 16 GB of bf16 weights leaves, say, 56 GiB of usable cache budget after activations and overhead, which is 14 concurrent 32K requests. That number — not the context window on the model card — is your concurrency ceiling, and it falls linearly as context grows. This is the same tokens-not-requests discipline I applied in [GPU cluster sizing for LLM inference](/insights/gpu-cluster-sizing-llm-inference): requests are not a unit of capacity; tokens times concurrency is.
+
+## How does attention scale with context length in compute?
+
+Memory is the linear problem. Compute is the quadratic one. Attention scores for a sequence of length n form an n-by-n matrix per head. The two matrix multiplies that dominate — QK-transpose and the weighted sum over V — cost, across all heads and layers:
+
+```text
+attention FLOPs (prefill)  ≈ 4 x n^2 x d_model x layers
+everything else (prefill)  ≈ 2 x N_params x n
+```
+
+The second line is the familiar rule that a forward pass costs about 2 FLOPs per parameter per token for the projections and MLPs. For our 70B model (d_model 8192, 80 layers), compare the two as context grows:
+
+```text
+n = 8K:    attention    176 TFLOPs   linear  1,147 TFLOPs   ratio 0.15
+n = 32K:   attention  2,815 TFLOPs   linear  4,588 TFLOPs   ratio 0.61
+n = 128K:  attention 45,036 TFLOPs   linear 18,350 TFLOPs   ratio 2.45
+```
+
+Set the two expressions equal and solve for the crossover: n = N_params / (2 x d_model x layers) ≈ 53,000 tokens for this model. Below ~50K context, prefill is mostly the linear term everyone budgets for. Above it, attention itself is the majority of your prefill compute, and every doubling of context quadruples that term. A team that load-tested at 8K and extrapolates linearly to 128K underestimates prefill cost by roughly a factor of three — and prefill cost is latency your user feels before the first token, plus money, per the arithmetic in [LLM inference cost per token](/insights/llm-inference-cost-per-token-math).
+
+Two honest caveats. Causal masking halves the attention term in principle (each token attends only to its past), and good kernels exploit that; the ratios above are the unmasked upper bound, so treat the crossover as order-of-magnitude, not a cliff edge. And sliding-window or sparse attention changes the exponent by construction — at the price of the model literally not seeing the full context you paid to store.
+
+## Why decode is a bandwidth problem, and batching stops helping
+
+Prefill is compute-bound; decode is bandwidth-bound. Generating one token for one request requires reading essentially all the weights (140 GB for our 70B in bf16) plus that request's entire KV cache, to produce a single token. On an H100 with roughly 3 TB/s of memory bandwidth, the ceiling at batch size one is about 3,000 / 143 ≈ 21 tokens per second at 8K context, falling to about 16 at 128K. The cache read is not yet dominant for a single request — but watch what batching does.
+
+Batching amortizes the weight read across requests; it does not amortize the cache read, because each request's cache is private. At 32K context, each request's cache is about 10.7 GB. Bytes read per decode step, and the resulting throughput ceiling:
+
+```text
+batch  1:   140 +   11 = 151 GB/step  ->  20 steps/s  ->   20 tokens/s
+batch  8:   140 +   86 = 226 GB/step  ->  13 steps/s  ->  106 tokens/s
+batch 32:   140 +  344 = 484 GB/step  ->   6 steps/s  ->  199 tokens/s
+batch 64:   140 +  687 = 827 GB/step  ->   4 steps/s  ->  232 tokens/s
+```
+
+Throughput saturates toward an asymptote of bandwidth divided by per-request cache size: 3,000 / 10.7 ≈ 280 tokens per second, no matter how large the batch. And you cannot reach even that, because batch 64 at 32K needs 640 GiB of cache memory that does not exist. This is the deep reason long context is expensive in a way short context is not: it simultaneously raises the per-request memory floor (capping batch size) and lowers the throughput ceiling that batching was supposed to raise. The two effects multiply. When a provider prices long-context tokens at a premium, this table is why — it is not price discrimination, it is physics with a margin on top.
+
+## What the papers actually changed: GQA, FlashAttention, PagedAttention
+
+Three well-known results attack three different terms of this math, and it is worth being precise about which term each one touches, because none of them repeals the scaling.
+
+Grouped-query attention (Ainslie et al., "GQA: Training Generalized Multi-Query Transformer Models from Multi-Head Checkpoints," 2023, arXiv:2305.13245) attacks the constant in the cache formula. Classic multi-head attention gives every query head its own KV head: our 70B would have 64 KV heads instead of 8, and the cache per token would be 2.5 MiB instead of 320 KiB — a single 128K request would need 320 GiB of cache. GQA shares each KV head across a group of query heads, cutting cache memory and cache bandwidth by the group size (8x here) at, the paper shows, quality close to multi-head attention. Almost every open model since ships GQA for exactly this reason: the KV head count in the config file is a serving-economics decision disguised as an architecture detail.
+
+FlashAttention (Dao et al., "FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness," NeurIPS 2022, arXiv:2205.14135) attacks memory traffic, not FLOPs. Standard attention materializes the n-by-n score matrix in GPU high-bandwidth memory; FlashAttention tiles the computation through fast on-chip SRAM and never writes that matrix out, reducing HBM accesses from Theta(n*d + n^2) to Theta(n^2*d^2/M) for SRAM size M, with exact — not approximate — results. What it does not do is change the quadratic FLOP count. It makes attention compute-bound instead of memory-bound, which is a large constant-factor win and no asymptotic one. Anyone who tells you FlashAttention makes long context cheap has confused the two.
+
+PagedAttention (Kwon et al., "Efficient Memory Management for Large Language Model Serving with PagedAttention," SOSP 2023, arXiv:2309.06180) attacks waste. Earlier serving systems reserved contiguous cache memory per request sized for the maximum length, and the authors measured only 20.4–38.2% of that reserved memory actually holding token state. PagedAttention borrows virtual-memory paging from operating systems: fixed-size blocks, allocated on demand, mapped through a block table. The cache formula above still governs how many bytes a token costs; paging governs how much of your GPU is stranded in reservations for tokens that never arrive. In the paper's measurements that recovered memory translated to 2–4x serving throughput at the same latency — because recovered memory is batch size, and batch size is throughput, until the asymptote above.
+
+Notice the pattern: architecture shrinks the constant, kernels shrink the traffic, systems shrink the waste. The exponents — linear memory, quadratic prefill compute — survive all three. That is why context windows keep growing on model cards while the price of actually using the far end of them stays stubborn.
+
+## So how should a builder budget context?
+
+The practical implications I take from this math, building retrieval-heavy products:
+
+First, treat context length as a priced resource with a convex cost curve, not a free buffer. The marginal token at 100K context costs more — in cache memory, in prefill compute, in decode bandwidth — than the marginal token at 4K. Retrieval that puts the right 4K in front of the model beats dumping 100K and hoping, on cost and usually on quality too; that is the same conclusion the [RAG chunking strategy math](/insights/rag-chunking-strategy-math) reaches from the recall side.
+
+Second, when evaluating a model, read the KV head count before the parameter count. Two models with identical parameter counts can differ 4x in cache per token, which is a 4x difference in concurrency at fixed context. The config file is a pricing document.
+
+Third, size serving capacity from the cache budget backward: usable HBM minus weights, divided by (bytes per token x expected context), is your max concurrency — then check whether the bandwidth asymptote at that context supports your latency target. If either number fails, no amount of autoscaling rhetoric fixes it; you need shorter contexts, a GQA-friendlier model, cache quantization (halving bytes per element halves the cache, at some quality risk you must eval), or more GPUs.
+
+The context window is the most marketed number in AI and the least examined. The examination is five minutes of multiplication. Do it before the architecture review, not after the invoice.
