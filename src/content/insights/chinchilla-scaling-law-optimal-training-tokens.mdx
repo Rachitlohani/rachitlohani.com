@@ -1,0 +1,85 @@
+---
+title: "Chinchilla Scaling Law: How Many Training Tokens per Parameter Is Optimal?"
+seoTitle: "Chinchilla Scaling Law: Optimal Training Tokens per Parameter"
+description: "The Chinchilla scaling law, derived: why ~20 training tokens per parameter is compute-optimal, where the 20 comes from, and when you should deliberately overtrain."
+pubDate: 2026-12-24
+tags: ["ai", "llm", "math", "papers", "systems"]
+draft: false
+---
+
+The Chinchilla scaling law is the most quoted rule of thumb in LLM training — roughly 20 training tokens per parameter is compute-optimal — and one of the least derived. People cite the 20 the way they cite a speed limit, without asking what optimization produced it, what objective it optimizes, or when breaking it is the right call. Those three questions matter, because the answer to the third one has quietly reversed: most production models today are deliberately trained far past the Chinchilla optimum, and the math says they should be.
+
+This is a paper perspective on Hoffmann, Borgeaud, Mensch, et al., ["Training Compute-Optimal Large Language Models"](https://arxiv.org/abs/2203.15556) (arXiv:2203.15556, March 2022, DeepMind) — what it actually proves, the derivation underneath the headline number, and what changes when the objective is not training loss but total cost of ownership. That last reframing is the one I use when I think about model economics at Qubere, where we buy inference by the token every day and train almost nothing: the training-optimal model and the serving-optimal model are different models, and Chinchilla is the tool that lets you compute the difference.
+
+## What the Chinchilla paper actually did
+
+The setup is a constrained optimization problem. You have a fixed compute budget C, measured in FLOPs. You must split it between model size N (parameters) and training data D (tokens). Training a transformer costs, to first order:
+
+```text
+C ≈ 6 x N x D   FLOPs
+```
+
+The 6 is 2 FLOPs per parameter per token for the forward pass (a multiply and an add) times roughly 3 for forward plus backward. It ignores attention's context-length term and embedding details, which is fine at the scales in the paper and worth remembering later.
+
+Hoffmann et al. trained over 400 language models, from 70 million to over 16 billion parameters, on 5 to 500 billion tokens, and estimated the compute-optimal frontier three independent ways: fixing model size and varying tokens, fixing compute and varying model size (IsoFLOP curves), and fitting a parametric loss surface. All three agreed on the headline: for compute-optimal training, N and D should scale in roughly equal proportion. Double the compute, and you should multiply both parameters and tokens by about the square root of 2 — not spend it mostly on parameters, as the earlier Kaplan et al. scaling laws had suggested (they recommended growing N about 5.5x and D only 1.8x per 10x of compute).
+
+The demonstration model, Chinchilla, made the point concretely: 70B parameters trained on 1.4 trillion tokens — the same compute budget as DeepMind's earlier Gopher, which had 280B parameters trained on 300B tokens. Chinchilla outperformed Gopher, GPT-3 (175B), Jurassic-1 (178B), and Megatron-Turing NLG (530B) across the paper's downstream evaluations, including 67.5% average accuracy on MMLU, more than 7 points above Gopher. A model one quarter the size won, purely by reallocating compute from parameters to data. The giants of that era were not too small. They were undertrained.
+
+## Where does 20 tokens per parameter come from?
+
+The third approach in the paper fits a parametric form for final training loss:
+
+```text
+L(N, D) = E + A / N^alpha + B / D^beta
+```
+
+E is the irreducible loss of the data distribution — the entropy floor no model beats. The other two terms are the penalties for finite capacity and finite data, each decaying as a power law. The fitted exponents are approximately alpha ≈ 0.34 and beta ≈ 0.28. That near-equality is the entire story: loss is almost equally sensitive, in fractional terms, to a shortfall in parameters as to a shortfall in data.
+
+Now minimize L subject to 6ND = C. Substituting D = C / (6N) and setting the derivative to zero gives the optimal allocation scaling:
+
+```text
+N_opt ∝ C^(beta / (alpha + beta))   ≈ C^0.46
+D_opt ∝ C^(alpha / (alpha + beta))  ≈ C^0.54
+```
+
+The exponents sum to 1, as they must, since C is proportional to their product. Because alpha and beta are close, both exponents sit near one half — hence "scale N and D equally." And because the exponents are near-equal, the ratio D_opt / N_opt is nearly constant across compute budgets. Evaluated at the budgets in the paper, that constant lands near 20 tokens per parameter. The 20 is not a law of nature. It is the value a ratio takes when two fitted exponents happen to be similar, at the scales fitted. Change the data distribution, the architecture, or the objective, and the constant moves.
+
+A worked example makes the recipe usable. Say you have C = 1.2 x 10^21 FLOPs — a serious but not frontier training run. Using D = 20N and C = 6ND = 120 N^2:
+
+```text
+N_opt = sqrt(C / 120) = sqrt(10^19) ≈ 3.2 billion parameters
+D_opt = 20 x N_opt ≈ 63 billion tokens
+Check: 6 x 3.2e9 x 6.3e10 ≈ 1.2e21 FLOPs  ✓
+```
+
+That is the whole Chinchilla calculation: two lines. If someone proposes training a 13B model on 15B tokens with that budget, or a 1B model on 200B tokens, they are off the frontier in opposite directions, and the loss surface tells you roughly how much that costs. Near the optimum the IsoFLOP curves are shallow — being off by 2x in the ratio costs little — but being off by 10x, as the pre-Chinchilla giants were, costs a great deal.
+
+## Why did Kaplan et al. get a different answer?
+
+This is the part of the paper I find most instructive as an operator, because the disagreement was methodological, not mathematical. Kaplan's runs used learning-rate schedules that were not matched to each run's token budget: models trained on more data were effectively evaluated mid-schedule, before the learning rate had decayed, which systematically understated the value of additional data. Hoffmann et al. tuned the cosine schedule length to each training horizon. Fix the measurement, and the optimum moves from "mostly parameters" to "equal proportions."
+
+The general lesson transfers directly to product engineering: when a scaling conclusion feels surprising, check whether the experiment's knobs were re-tuned at each scale before believing the exponent. I see the same failure in eval design — a benchmark harness tuned for one model generation quietly penalizing the next — which is why I treat [AI agent evaluation metrics](/insights/ai-agent-evaluation-metrics-sample-size) as a measurement problem first and a modeling problem second. Scaling laws are only as honest as the protocol that produced them.
+
+## When should you deliberately overtrain past Chinchilla-optimal?
+
+Here is where the paper's objective stops being your objective. Chinchilla minimizes training loss for a fixed training budget. It says nothing about inference. But a deployed model pays for its parameters on every token it ever serves: inference costs roughly 2N FLOPs per generated token (the forward pass alone). If the model will serve T tokens over its lifetime, total compute is:
+
+```text
+C_total ≈ 6ND  (training)  +  2NT  (inference)
+```
+
+Now rerun the optimization with this objective and a target loss, and the optimum shifts toward smaller N and larger D — overtraining. The intuition is clean: parameters are a recurring cost, training tokens are a one-time cost. Every parameter you remove saves 2 FLOPs on every future token, forever; the extra training data you buy to compensate is paid once.
+
+Put numbers on it with the paper's own model. Chinchilla: N = 70B, D = 1.4T, training cost 6 x 70e9 x 1.4e12 ≈ 5.9 x 10^23 FLOPs. Suppose it then serves 1 trillion tokens in production. Inference costs 2 x 70e9 x 1e12 = 1.4 x 10^23 FLOPs — about 24% on top of training. Now consider a 35B model trained on 2.8T tokens: identical training FLOPs, slightly worse loss (it sits off the training frontier), but inference cost halves, saving 0.7 x 10^23 FLOPs over that serving lifetime. Whether that trade is worth it depends on how much the small loss increase costs you in product quality versus a permanent halving of serving cost — and serving cost is the term that shows up in [LLM inference cost per token](/insights/llm-inference-cost-per-token-math) every single day. If T is large relative to D, the inference term dominates and aggressive overtraining wins. This is exactly what the industry did: modern open models are routinely trained at 100+ tokens per parameter, five times the Chinchilla ratio, not because the paper was wrong but because the objective changed.
+
+The same logic runs in reverse for a model you train once and barely serve — a research artifact, a one-off fine-tune for a single analysis. There, T ≈ 0, the Chinchilla objective is the right one, and overtraining is waste. The rule is not "20 tokens per parameter." The rule is: state your objective, including lifetime serving volume, then optimize. I made the same point from the cost side in [how we reduce LLM inference and training cost](/insights/reduce-llm-inference-and-training-cost): the cheapest token is usually the one a smaller, better-trained model generates.
+
+## Where the Chinchilla scaling law breaks
+
+Four limits worth keeping in view. First, data is not infinite or free: the law assumes fresh tokens of consistent quality. Repeated epochs yield diminishing returns, and high-quality data curation is often the real constraint — the loss surface has no term for "we ran out of good text." Second, the 6ND approximation ignores attention compute, which grows with context length; at long context the true cost per token rises and the optimum shifts again, the same effect I worked through in the [KV cache memory calculation](/insights/kv-cache-memory-calculation-context-length). Third, mixture-of-experts models decouple total parameters from active parameters per token, so "N" itself becomes ambiguous — the law was fit on dense transformers. Fourth, loss is not product quality: downstream capability, instruction following, and reasoning can scale differently from pretraining cross-entropy, and nobody's users pay for perplexity.
+
+None of that diminishes the paper. It gave the field a correct first-order allocation rule, a clean demonstration that the previous allocation was badly wrong, and — read carefully — a template for how to think: write the loss as a function of the resources, write the constraint, differentiate, and check which terms your real objective is missing. That template is worth more than the 20.
+
+## The builder's version
+
+If you are training, start from D ≈ 20N, then adjust for lifetime serving volume: the more tokens the model will generate, the smaller and more overtrained it should be. If you are buying inference, as most of us are, read model cards through this lens — a smaller model trained on far more tokens is often the better product at a fraction of the serving cost, and its parameter count understates it. And whatever you are scaling, re-tune the measurement at each scale before trusting the exponent. The most expensive sentence in AI engineering is "the scaling law says," uttered about a law fit to a different objective than yours.
