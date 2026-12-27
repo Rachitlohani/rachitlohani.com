@@ -1,0 +1,125 @@
+---
+title: "AI Agent Reliability: The Compounding-Error Math Behind Long-Horizon Agents"
+seoTitle: "AI Agent Reliability Math: Why Errors Compound as p^n"
+description: "AI agent reliability is compounding-error math: a 95% step gives a 36% 20-step agent. Verifiers, retries, voting, and checkpoints, derived with numbers."
+pubDate: 2026-12-27
+tags: ["ai", "agents", "llm", "math", "evals", "systems"]
+draft: false
+---
+
+AI agent reliability is the problem I keep coming back to when I build with agents, because the arithmetic is unforgiving and most demo-driven intuition gets it backwards. A step that succeeds 95% of the time feels production-ready. Chain twenty of those steps together — read the document, extract the fields, classify, check the rule, draft the output, file it — and you do not have a 95% agent. You have a 36% agent. Nothing about the model changed. Multiplication happened. This essay is the math I use to think about that: why errors compound as p^n, what a verifier actually buys you (it is more than intuition says, and the reason is Bayes), when majority voting helps and when it actively hurts, and why the highest-leverage reliability decision is usually architectural — shorten the chain, checkpoint the state, put the human where the derivative is largest — rather than a better prompt.
+
+## The compounding-error equation: reliability is p^n
+
+Start with the simplest model that is still true. An agent task decomposes into n steps. Step i succeeds with probability p_i, and — the strong assumption, which I will relax below — the steps fail independently and a single failure ruins the run. Then end-to-end success is:
+
+```text
+P(success) = p_1 * p_2 * ... * p_n
+```
+
+If every step has the same reliability p, that is p^n, an exponential decay in chain length. The numbers deserve a table, because percentages hide exponents:
+
+| Per-step p | n = 5 | n = 10 | n = 20 | n = 50 | n = 100 |
+|------------|-------|--------|--------|--------|---------|
+| 0.90 | 0.59 | 0.35 | 0.12 | 0.005 | ~0 |
+| 0.95 | 0.77 | 0.60 | 0.36 | 0.08 | 0.006 |
+| 0.98 | 0.90 | 0.82 | 0.67 | 0.36 | 0.13 |
+| 0.99 | 0.95 | 0.90 | 0.82 | 0.61 | 0.37 |
+| 0.995 | 0.98 | 0.95 | 0.90 | 0.78 | 0.61 |
+
+Read the diagonal and the lesson lands: to run a 50-step agent at the reliability of a 5-step agent, you do not need a slightly better model, you need per-step reliability to move from 0.95 to roughly 0.995 — an order of magnitude fewer errors per step. Inverting the equation makes the requirement explicit. For a target end-to-end reliability R over n steps, each step needs:
+
+```text
+p_required = R^(1/n)  ≈  1 - (1 - R)/n     for R near 1
+```
+
+For R = 0.90 and n = 20, p_required = 0.9947. For n = 50, it is 0.9979. The approximation is the useful form: your per-step error budget is the total error budget divided by the chain length. A 10% failure allowance spread over 20 steps is 0.5% per step. When someone tells me their agent is "95% accurate," my first question is always: per what — per step, per task, measured how, on how many cases? That measurement question is its own discipline; I worked through [how many eval cases you need before an agent score means anything](/insights/ai-agent-evaluation-metrics-sample-size) separately, and the short version is that distinguishing 99.5% from 99.0% per step takes thousands of trials, which most teams have not run.
+
+There is a second framing I find more visceral. If each step fails independently with probability 1 − p, the number of steps before the first failure is geometric with mean 1/(1 − p). At p = 0.95, the expected run length before something breaks is 20 steps. At p = 0.98, 50 steps. At p = 0.99, 100. So a "95% reliable step" is really the statement "expect a failure every twenty actions." For a coding agent taking hundreds of actions, or a document workflow touching dozens of fields, that is not a tail risk. It is the median experience.
+
+## Why independence is the optimistic assumption
+
+p^n is actually the friendly version of the problem, for two reasons.
+
+First, errors are correlated through state. In a real agent, step i does not just succeed or fail — it writes state that step i+1 reads. A mis-extracted field, a wrong intermediate conclusion, a hallucinated identifier: these do not stay contained, they become premises. Conditional on an early error, later steps often succeed *at executing the wrong plan*, which your per-step eval — usually run on clean inputs — scores as success. So the effective p_i measured in isolation overstates p_i in the chain, and the failures cluster in the runs that were already doomed. The independence assumption fails in the direction that hurts.
+
+Second, difficulty is heterogeneous. Suppose (illustrative numbers) 80% of tasks are easy, with per-step p = 0.99, and 20% are hard, with p = 0.85, over n = 20 steps. The average per-step reliability is 0.8 × 0.99 + 0.2 × 0.85 = 0.962, and 0.962^20 ≈ 0.46. But the true end-to-end rate is the mixture: 0.8 × 0.99^20 + 0.2 × 0.85^20 = 0.8 × 0.82 + 0.2 × 0.039 ≈ 0.66. Interesting — here the naive calculation *understates* reliability, because easy tasks carry the average. The operational consequence cuts the other way, though: your failures are concentrated in a hard subpopulation where the agent almost never succeeds (3.9%), and aggregate metrics hide that completely. If the hard 20% is also your highest-value 20% — the complex filings, the messy documents, the edge-case customers — the headline number is actively misleading. Segment reliability by task difficulty, or you are flying on an average of two different systems.
+
+## What a verifier buys you: the Bayes calculation
+
+The standard answer to compounding error is verification: check each step, retry on failure. The math of why this works so well is worth doing properly, because it tells you where to spend.
+
+Model one step with a generate-verify-retry loop. The generator is correct with probability p. The verifier catches a wrong output with probability d (its sensitivity to errors) and falsely rejects a correct output with probability f. On rejection, you retry, independently. Per attempt there are three outcomes:
+
+```text
+accept correct:  a_c = p * (1 - f)
+accept wrong:    a_w = (1 - p) * (1 - d)
+retry:           1 - a_c - a_w
+```
+
+The loop eventually accepts something, and the probability the accepted output is correct is a_c / (a_c + a_w). The expected number of attempts is 1 / (a_c + a_w). Now plug in a mediocre generator, p = 0.95, a verifier with f = 0.02 false rejections, and vary its error-detection rate d:
+
+| Verifier detection d | Effective step reliability | Expected attempts | 20-step agent |
+|----------------------|---------------------------|-------------------|---------------|
+| 0 (no real check) | 0.949 | 1.02 | 0.35 |
+| 0.50 | 0.974 | 1.05 | 0.59 |
+| 0.80 | 0.989 | 1.06 | 0.81 |
+| 0.90 | 0.995 | 1.07 | 0.90 |
+| 0.99 | 0.9995 | 1.07 | 0.99 |
+
+Two things jump out. First, a verifier that catches 90% of errors converts a 95% generator into a 99.5% step — it does the work of an order-of-magnitude model improvement — at a cost of 7% more attempts. Second, the cost barely moves with d, because retries are triggered mostly by the errors themselves. Verification is cheap precisely when generation is mostly right, which is exactly the regime agents live in. This is the same asymmetry that makes [routing between models on correction feedback](/insights/llm-router-multi-provider-cost-optimization) attractive: feedback signals are cheap relative to generation, so architectures that consume feedback aggressively win.
+
+The Bayesian view explains the mechanism. Before verification, P(error) = 5%. A verifier with 90% sensitivity and 98% specificity passes an output; the posterior probability it is still wrong is:
+
+```text
+P(error | pass) = 0.05 * 0.10 / (0.05 * 0.10 + 0.95 * 0.98)
+                = 0.005 / 0.936
+                ≈ 0.0053
+```
+
+Passing a decent check divides your error rate by roughly ten, because correct outputs pass almost always while errors mostly get caught — the denominator is dominated by the good mass. This is why, in systems we build at Qubere, I would rather have a mediocre generator plus a strong deterministic check — schema validation, arithmetic reconciliation, a rule lookup, a cross-field consistency test — than a stronger generator with no check. Deterministic verifiers are the extreme case: d near 1 for the error classes they cover, f near 0, and cost near zero. The catch, and it is the whole game, is coverage: a verifier only divides the error rate of the failure modes it can see. If half your errors are semantic — plausible, well-formed, wrong — and your checks are syntactic, your effective d is capped at 0.5 no matter how good the checks are, and the table says that buys you 0.59 instead of 0.90. Spend verifier effort on covering the error distribution, not on polishing checks for errors you already catch.
+
+One more subtlety: the retry loop assumed retries are independent draws. If the generator fails deterministically on a given input — same prompt, temperature near zero, same wrong answer — retrying is theater. Retries only help to the extent that failure is stochastic or the retry changes something: different temperature, different model, the verifier's complaint fed back into the prompt. Feedback-conditioned retry is where the real gains are, because it converts the verifier from a filter into a teacher for that specific instance.
+
+## Majority voting and self-consistency: Condorcet's condition
+
+The other classic reliability lever is redundancy: sample k answers, take the majority. This is Condorcet's jury theorem wearing a GPU bill. If each sample is independently correct with probability p, majority-of-k accuracy is the binomial tail:
+
+```text
+P(majority correct) = sum_{i > k/2} C(k, i) * p^i * (1 - p)^(k - i)
+```
+
+| Per-sample p | k = 1 | k = 3 | k = 5 | k = 9 | k = 15 |
+|--------------|-------|-------|-------|-------|--------|
+| 0.60 | 0.60 | 0.65 | 0.68 | 0.73 | 0.79 |
+| 0.70 | 0.70 | 0.78 | 0.84 | 0.90 | 0.95 |
+| 0.80 | 0.80 | 0.90 | 0.94 | 0.98 | 0.996 |
+| 0.40 | 0.40 | 0.35 | 0.32 | 0.27 | 0.21 |
+
+The last row is the one to memorize: if p < 0.5, voting makes things *worse*, monotonically in k. Voting amplifies whatever the base rate is; it is not a source of correctness, it is a multiplier on competence. And the independence assumption is doing heavy lifting — samples from the same model on the same prompt share systematic biases, so the effective k is smaller than the nominal k, sometimes much smaller. If there is a common-mode failure probability c — the model reliably misunderstands this class of input — then no amount of voting pushes accuracy above roughly 1 − c. Diversity is what you are actually buying with redundancy: different models, different prompts, different retrieval, different decompositions. Five samples from one model at temperature 0.7 is closer to k = 2 than k = 5. This is also where voting collides with cost: k samples is k times the inference spend, and [inference cost per token compounds through every architectural choice](/insights/llm-inference-cost-per-token-math), so voting belongs on the few steps where the error budget demands it, not spread evenly across the chain.
+
+## Shorten the chain, checkpoint the state, place the human by derivative
+
+Given p^n, there are exactly three structural levers, and I think teams underweight all three relative to model selection.
+
+**Shorten n.** Merging steps trades per-step reliability for fewer multiplications. Twenty steps at p = 0.98 gives 0.67. If merging pairs of steps into ten larger steps drops per-step reliability to 0.965, you get 0.965^10 ≈ 0.70 — better, despite each step being "worse." The break-even is easy to compute and almost never computed. Every decomposition decision — how granular are the tools, how many round trips, how much the model does per call — is a reliability decision, not just a latency one. Fewer, bigger steps also mean fewer state handoffs where context gets lossy.
+
+**Checkpoint and resume.** p^n assumes failure means starting over, or worse, shipping the failure. If the agent checkpoints verified state every m steps, a failure costs you at most m steps of rework, and — more importantly — verified checkpoints stop error propagation, converting one 50-step chain into five independent 10-step chains with gates between them. The reliability math changes from p^50 to something governed by the gate quality at each checkpoint, which is the verifier math above. Idempotent tools and resumable state are reliability features, full stop.
+
+**Place humans where the derivative is largest.** Human review is a verifier with high d and high cost. The question is where a unit of review buys the most end-to-end reliability. From the table: adding a d = 0.9 check to every step moved a 20-step agent from 0.36 to 0.90. But you rarely need every step — you need the steps where errors are (a) likely, (b) undetectable downstream, and (c) expensive. An error that a later deterministic check will catch anyway needs no human. An error that silently becomes a premise for everything after it — the extracted identifier, the classification that selects the rule set — is where review pays. In our world, that is the design principle behind human-in-the-loop: not "a human approves the final output," which asks them to re-derive twenty steps, but "a human confirms the three load-bearing intermediate facts," which the math says is nearly as good and actually gets done carefully.
+
+## FAQ: AI agent reliability in one pass
+
+**Why do AI agents fail on long tasks even with a good model?** Because end-to-end success multiplies: n steps at per-step reliability p give p^n. At p = 0.95 and n = 20, that is 0.36. The model can be excellent per step and the system still unreliable.
+
+**How reliable does each step need to be?** For target R over n steps, p ≈ 1 − (1 − R)/n. Ninety percent over 20 steps needs ~99.5% per step — an error budget of 0.5% per step.
+
+**Do verifiers and retries actually fix compounding error?** Yes, disproportionately: a verifier catching 90% of errors turns a 95% step into ~99.5% effective reliability at ~7% extra attempts, provided retries are not deterministic repeats and the verifier covers the actual error modes.
+
+**Does majority voting make agents more reliable?** Only if each sample is better than chance and errors are reasonably independent. Below p = 0.5 voting hurts, and correlated errors cap the gain regardless of k.
+
+**What is the single highest-leverage reliability move?** Usually architectural: fewer steps, verified checkpoints that stop error propagation, and human review placed on load-bearing intermediate facts rather than final output.
+
+## What I take from the math
+
+The p^n equation reframes agent engineering as error-budget engineering. Once you see reliability as a budget divided by chain length, the roadmap sorts itself: measure per-step p honestly and segmented by difficulty; build verifiers for the error modes that dominate, preferring deterministic checks where the domain allows them; make retries change something; shorten chains where the break-even math favors it; checkpoint so failures are local; and spend human attention where the derivative is largest. A better base model helps everything multiplicatively, which is real — moving p from 0.95 to 0.98 nearly doubles 20-step reliability — but it is one lever among several, and often not the cheapest. The teams that ship reliable agents will not be the ones with the best demo. They will be the ones who did this multiplication before their users did it for them.
