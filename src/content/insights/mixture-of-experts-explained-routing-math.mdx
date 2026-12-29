@@ -1,0 +1,105 @@
+---
+title: "Mixture of Experts Explained: The Routing Math Behind Sparse LLMs"
+seoTitle: "Mixture of Experts Explained: Active Parameters, Routing, and Capacity Math"
+description: "Mixture of experts explained with the math: total vs active parameters, top-k routing, capacity factor, load-balancing loss, and why batching erodes sparsity."
+pubDate: 2026-12-29
+tags: ["ai", "llm", "inference", "math", "papers", "systems"]
+draft: false
+---
+
+Mixture of experts explained in one sentence: a sparse model separates what it *knows* from what it *computes* for any given token. A dense transformer uses every parameter for every token, so capacity and compute are the same number. A mixture-of-experts (MoE) model replaces each feed-forward block with several parallel feed-forward networks — the experts — and a small learned router that sends each token to only a few of them. The model can therefore store far more knowledge than it spends arithmetic on. That decoupling is why most frontier-scale models are now sparse, and it is also where the operational surprises live: you pay memory for the total parameter count, compute for the active count, and a routing tax that grows exactly when you batch aggressively to make serving cheap. I run a router at the provider level for our own AI workloads — [routing across models and providers on cost, latency, and correction feedback](/insights/llm-router-multi-provider-cost-optimization) — and the token-level version inside an MoE layer obeys surprisingly similar math, including the failure mode where the router collapses onto a favorite and starves everything else.
+
+## What is a mixture of experts layer, exactly?
+
+In a standard transformer block, the feed-forward network (FFN) holds roughly two-thirds of the parameters. An MoE layer keeps attention dense and shared, but replaces that single FFN with `N` expert FFNs, `E_1 ... E_N`, plus a router (also called a gate) with weight matrix `W_g`. For a token with hidden state `x`:
+
+```text
+logits  l = x · W_g                     # one score per expert
+weights g = softmax(TopK(l))            # keep k largest, rest set to -infinity
+output  y = sum_i g_i · E_i(x)          # only k experts actually run
+```
+
+Mixtral 8x7B, from Jiang et al. at Mistral AI (*Mixtral of Experts*, arXiv:2401.04088, January 2024), is the cleanest public example: `N = 8` experts per layer, `k = 2` active per token, 32 layers, hidden dimension 4,096, and each expert a SwiGLU block with inner dimension 14,336. The router itself is tiny — a 4,096 × 8 matrix, about 33 thousand parameters per layer — yet it decides which of the model's billions of parameters a token is allowed to use. Routing is per token and per layer: two adjacent tokens in the same sentence routinely take different paths, and the same token can visit entirely different experts at layer 5 and layer 25.
+
+One clarification that marketing copy often muddles: "8x7B" does not mean eight 7-billion-parameter models stitched together. Only the FFNs are replicated. Attention, embeddings, and norms are shared, which is exactly why the arithmetic below lands at 46.7B total rather than 56B.
+
+## Total vs active parameters: deriving Mixtral's 46.7B and 12.9B
+
+The two numbers every MoE discussion quotes — total (or sparse) parameters and active parameters — fall out of one multiplication each. A SwiGLU expert has three matrices of shape 4,096 × 14,336:
+
+```text
+one expert        = 3 × 4096 × 14336        ≈ 176.2M parameters
+all experts       = 176.2M × 8 × 32 layers  ≈ 45.1B
+attention         = (4096² + 2×4096×1024 + 4096²) × 32 ≈ 1.34B
+embeddings + head = 2 × 32000 × 4096        ≈ 0.26B
+total             ≈ 45.1 + 1.34 + 0.26      ≈ 46.7B   (paper rounds to 47B)
+
+active per token  = 2 experts/layer instead of 8:
+                  ≈ 11.3B (experts) + 1.34B (attention) + head ≈ 12.9B
+```
+
+So a token touches about 28% of the stored weights. Forward-pass arithmetic is roughly `2 × N_active` FLOPs per token — the standard multiply-add count I derived in [the inference cost per token math](/insights/llm-inference-cost-per-token-math) — which gives Mixtral about 26 GFLOPs per token versus about 93 GFLOPs for a dense 46.7B model. That 3.6× compute ratio, at roughly the quality of a much larger dense model, is the entire pitch for sparsity. The Switch Transformer paper (Fedus, Zoph & Shazeer, *Switch Transformers: Scaling to Trillion Parameter Models with Simple and Efficient Sparsity*, arXiv:2101.03961, 2021) pushed the same idea to its limit with `k = 1` and scaled to a 1.6-trillion-parameter model, Switch-C, at a per-token compute cost comparable to a model a small fraction of that size.
+
+But notice what did *not* shrink: memory. All 46.7B parameters must be resident, because the next token might route anywhere. In FP16 that is about 93 GB of weights before KV cache — two 80 GB GPUs, or one GPU with [INT4 quantization bringing it to roughly 24 GB](/insights/llm-quantization-int4-vs-int8-math). MoE trades a compute problem for a memory problem, and whether that trade is good depends entirely on which resource your serving stack is actually bound by. This is the same tokens-not-requests discipline as [sizing a GPU cluster for LLM inference](/insights/gpu-cluster-sizing-llm-inference): the headline parameter count tells you almost nothing until you split it into what is stored, what is read, and what is computed.
+
+## Why batching quietly erodes the sparsity win
+
+Here is the calculation I wish more MoE serving discussions included. Decode at batch size 1 is memory-bandwidth-bound: generating one token requires reading the active weights once, so Mixtral reads ~26 GB (FP16, 12.9B active) per token instead of ~93 GB. Sparsity is a direct bandwidth multiplier.
+
+Now batch. With `B` tokens decoding together, each token picks 2 of 8 experts per layer, roughly independently. The probability that a given expert is touched by at least one token in the batch is:
+
+```text
+P(expert touched) = 1 - (1 - k/N)^B = 1 - (0.75)^B
+
+B = 1    →  25.0% of experts read     (the advertised sparsity)
+B = 4    →  68.4%
+B = 8    →  90.0%
+B = 16   →  99.0%
+B = 32   →  99.99%
+```
+
+By batch 16, essentially every expert's weights are read on every decode step. The bandwidth saving has evaporated — you are streaming the full 93 GB per step, same as a dense 46.7B model — while the arithmetic saving remains, because each token still only multiplies through 2 experts. Whether that matters depends on your regime. At large batch, decode becomes compute-bound anyway, so losing the bandwidth advantage costs little; the FLOPs advantage is the one you keep. At small batch — interactive latency-sensitive serving, the regime most product teams actually live in — sparsity helps twice. The mistake is quoting the 3.6× number without stating the batch size it was measured at. (The independence assumption is a simplification; Mixtral's own routing analysis found locality, with the same expert repeating as first choice for consecutive tokens about 28% of the time at one layer versus 12.5% at random, which softens the curve slightly for single-sequence decode but not for multi-user batches.)
+
+## Expert capacity: the queueing contract inside the layer
+
+Routers do not distribute tokens perfectly evenly, but hardware wants fixed-size buffers. MoE implementations therefore cap how many tokens each expert may process per step. Switch formalized this as expert capacity:
+
+```text
+capacity = (tokens per batch × k / N) × capacity_factor
+```
+
+The capacity factor is slack: 1.0 means exactly the perfectly balanced share, 1.25 means 25% headroom. Tokens routed to an over-subscribed expert beyond capacity are *dropped* — in Switch they skip the FFN entirely and pass through the residual connection, receiving no expert computation at that layer.
+
+Run the numbers for an illustrative prefill batch of 8,192 tokens on a Mixtral-shaped layer (`N = 8`, `k = 2`): total assignments are 16,384, mean load per expert is 2,048, and capacity factor 1.25 gives a buffer of 2,560. If routing were uniform and independent, each expert's load is binomial with standard deviation sqrt(8192 × 0.25 × 0.75) ≈ 39 tokens — so the 512-token slack is about 13 standard deviations. Random fluctuation will essentially never overflow the buffer. Overflow is therefore never a statistics problem; it is a *skew* problem. If the router sends 35% of tokens to one favorite expert instead of 25%, that expert's mean load is 2,867 against a 2,560 buffer, and roughly 11% of its tokens get dropped, every step, systematically — and dropped tokens are not random tokens, they are precisely the tokens the router thought that expert was best for. Capacity factor buys insurance against skew at a direct price: buffers are padded to capacity whether or not tokens fill them, so factor 1.25 wastes up to 20% of expert compute on padding in the perfectly balanced case. This is the same headroom-versus-utilization trade as any queueing system, just relocated inside the neural network.
+
+## The load-balancing loss: preventing router collapse
+
+Why would routing skew that badly? Because of a positive feedback loop. An expert that gets slightly more tokens early in training trains faster, becomes better, and the router — which is rewarded only for lower task loss — sends it even more tokens. Left alone, routing collapses onto a few experts and the rest are dead weight you still pay memory for. Every serious MoE design adds an auxiliary loss to fight this. Switch's version, now the standard template, is:
+
+```text
+f_i = fraction of tokens dispatched to expert i        (hard counts, not differentiable)
+P_i = mean router probability assigned to expert i     (soft, differentiable)
+L_aux = alpha × N × sum_i (f_i × P_i),   alpha = 0.01 in Switch
+```
+
+The product form is the trick. `f_i` comes from an argmax and has no gradient; `P_i` is a smooth mean of softmax outputs. Multiplying them means the gradient of `L_aux` pushes probability mass away from exactly the experts that were empirically overloaded, with strength proportional to the overload. Under perfectly uniform routing, `f_i = P_i = 1/N`, so `N × sum_i f_i P_i = 1` and the loss sits at its floor of `alpha`. Under total collapse onto one expert, it rises to `alpha × N` — for `N = 8`, eight times the floor. The coefficient `alpha` is an exchange rate between two objectives: too small and collapse wins; too large and you are forcing uniform routing even when the data genuinely wants specialization, taxing quality to satisfy a load metric. Switch settled on 0.01 after sweeping several orders of magnitude, and that tension — balance as a constraint, not a goal — is worth remembering whenever someone proposes fixing an imbalanced system by penalizing imbalance harder. I see the identical pattern in provider-level routing: a router optimizing only latency will hammer the fastest provider until its queue makes it the slowest, which is why any production router, token-level or provider-level, needs an explicit load term and not just a quality term.
+
+## What do experts actually specialize in?
+
+The intuitive story — one expert for math, one for French, one for code — is mostly false, and Mixtral's routing analysis is the evidence. The authors found expert choice was similar across arXiv, PubMed, and PhilPapers text; no clean domain experts emerged. What they did find was locality (the 28% consecutive-token repeat rate above) and some syntactic structure. Specialization, where it exists, seems to be in terms of token identity and local function rather than topic. I read this as a warning against anthropomorphizing the architecture: the benefit of MoE is conditional capacity — more parameters available to fit the distribution, selected by a learned function — not a committee of domain specialists. The combinatorics still favor sparsity: with `N = 8, k = 2` there are C(8,2) = 28 expert pairs per layer, and across 32 layers the number of distinct paths through the network is astronomically larger than any token count, which is another way of seeing why conditional compute fits data so much better than dense compute at the same FLOPs. Modern designs push this further with many small experts and a few always-on "shared" experts, keeping active parameters fixed while shrinking `k/N` — more paths, finer specialization, at the cost of harder load balancing and more all-to-all communication when experts live on different GPUs.
+
+That communication cost is worth one worked number. In expert-parallel serving, a token's hidden state (4,096 dimensions × 2 bytes = 8 KB in BF16) must be dispatched to the GPUs holding its chosen experts and the results combined back: roughly `2 × k × 8 KB = 32 KB` per token per layer if experts are remote, or about 1 MB per token across 32 layers. At 10,000 tokens/sec of aggregate decode that is ~10 GB/s of all-to-all traffic — comfortable on NVLink, painful across nodes. Sparsity is never free; it converts FLOPs into memory footprint and network traffic, and the exchange rate depends on your interconnect.
+
+## How should a builder decide between dense and MoE?
+
+My working rules, stated as plainly as I can. First, compare models on active parameters for cost and total parameters for memory, never one number: an MoE model's serving bill is set by the first, its hardware bill by the second. Second, state your batch regime before believing any speedup claim — below batch ~8 sparsity saves bandwidth and compute, above ~16 it saves compute only. Third, if you self-host, budget for routing pathologies: capacity factor, dropped-token rate, and per-expert load are production metrics, not training trivia, and a skewed router silently degrades quality for exactly the inputs it routes most confidently. Fourth, quantization and MoE compose well because they attack different terms — quantization shrinks the total-parameter memory that MoE inflates — so a quantized MoE is often the practical sweet spot for a small cluster.
+
+The deeper point is that MoE is the architecture admitting, in its structure, that not every token deserves the same compute. That is the same admission behind speculative decoding, cascades, and provider routing: uniform compute per token is a convenience, not a law. The math above — active fraction, touch probability, capacity slack, balance loss — is how you check whether a given sparse model is actually delivering that admission's promise in your serving regime, or just moving the cost somewhere your dashboard does not look.
+
+## References
+
+- Jiang, A. Q., Sablayrolles, A., et al. (Mistral AI). *Mixtral of Experts.* arXiv:2401.04088, January 2024. https://arxiv.org/abs/2401.04088
+- Fedus, W., Zoph, B., & Shazeer, N. *Switch Transformers: Scaling to Trillion Parameter Models with Simple and Efficient Sparsity.* arXiv:2101.03961, 2021. https://arxiv.org/abs/2101.03961
+- Shazeer, N., et al. *Outrageously Large Neural Networks: The Sparsely-Gated Mixture-of-Experts Layer.* arXiv:1701.06538, 2017. https://arxiv.org/abs/1701.06538
+
+*Illustrative numbers are labeled as such; Mixtral and Switch figures are from the papers cited. I write about AI systems and the math behind them at [rachitlohani.com](/about).*
