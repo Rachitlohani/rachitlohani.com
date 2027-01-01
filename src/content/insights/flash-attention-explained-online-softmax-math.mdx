@@ -1,0 +1,90 @@
+---
+title: "Flash Attention Explained: The Online Softmax Math Behind Exact, Faster Attention"
+seoTitle: "Flash Attention Explained: Online Softmax, Tiling, and IO Complexity"
+description: "Flash attention explained with the math: online softmax and tiling compute exact attention without materializing the N×N matrix. IO complexity and a worked example."
+pubDate: 2027-01-01
+tags: ["ai", "llm", "math", "papers", "systems", "inference"]
+draft: false
+---
+
+Flash attention is the rare systems paper that changed what models people could afford to train without changing the model at all. That sentence is the whole point, and it is worth pausing on: flash attention computes *exactly* the same attention as the textbook formula — same scores, same softmax, same output, up to floating-point rounding — and it is still several times faster and far more memory-efficient. Nothing was approximated, sparsified, or linearized. The algorithm's mathematics did not change; its *data movement* did. The paper is Tri Dao, Daniel Y. Fu, Stefano Ermon, Atri Rudra, and Christopher Ré, *FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness* (arXiv:2205.14135, NeurIPS 2022), and I consider it the cleanest demonstration I know of a principle that governs far more than GPUs: on modern hardware, the scarce resource is rarely arithmetic. It is bytes moved between levels of a memory hierarchy. This essay derives the two ideas that make flash attention work — tiling and the online softmax — works the roofline arithmetic for a realistic head, and ends with what the result does and does not fix if you operate LLM inference for a living.
+
+## Why is standard attention memory-bound, not compute-bound?
+
+Start with the textbook computation for one attention head. Queries, keys, and values are matrices `Q, K, V`, each `N × d` for sequence length `N` and head dimension `d`:
+
+```text
+S = Q Kᵀ / sqrt(d)        N × N scores
+P = softmax(S)            row-wise
+O = P V                   N × d output
+```
+
+Implemented naively as separate GPU kernels, each step materializes its output in HBM — the GPU's large off-chip memory, 40–80 GB on an A100 at roughly 1.5 TB/s — and the next step reads it back. The score matrix `S` is written, read, transformed into `P`, written again, and read again for the multiply with `V`. That is four passes over an `N × N` matrix through the slowest memory on the chip, while the fast memory — on-chip SRAM, about 20 MB total on an A100 but with bandwidth around 19 TB/s, more than ten times HBM — sits mostly idle. Dao et al.'s framing is that the standard implementation is not slow because attention has too many FLOPs. It is slow because it insists on storing an intermediate that nobody actually needs.
+
+The worked numbers make this concrete. Take `N = 8,192` and `d = 128`, a perfectly ordinary long-context head:
+
+```text
+S entries            = 8192² = 67.1 million
+S size in FP16       = 67.1M × 2 bytes ≈ 134 MB   (per head, per layer)
+HBM traffic for S,P  ≈ 4 × 134 MB ≈ 536 MB        (write S, read S, write P, read P)
+Time at 1.5 TB/s     ≈ 536 MB / 1.5 TB/s ≈ 0.36 ms
+
+FLOPs: QKᵀ is 2·N²·d ≈ 17.2 GFLOP; PV is the same; total ≈ 34.4 GFLOP
+Time at 312 TFLOP/s  ≈ 34.4 GFLOP / 312 TFLOP/s ≈ 0.11 ms   (A100 FP16 tensor peak)
+```
+
+So even at peak tensor-core throughput, the arithmetic needs about a third of the time the memory traffic needs — and real kernels do not sustain peak. The standard way to say this is *arithmetic intensity*: FLOPs performed per byte moved. Here it is `34.4 GFLOP / 536 MB ≈ 64 FLOP/byte`. The A100's balance point — peak FLOPs divided by peak bandwidth, `312 TFLOP/s / 1.5 TB/s ≈ 208 FLOP/byte` — is the intensity a kernel must exceed to be compute-bound. Standard attention, at 64, is nowhere close. It is pinned to the bandwidth roof of the roofline model, and every doubling of sequence length quadruples both the traffic and the stored matrix. This is also why the [KV cache memory calculation](/insights/kv-cache-memory-calculation-context-length) and attention-matrix memory are different problems that are easy to confuse: the KV cache is `O(N·d)` state you must keep; the `N × N` score matrix is `O(N²)` scratch you never needed to keep at all.
+
+## What does flash attention actually do differently?
+
+Flash attention fuses the whole computation into one kernel and processes the matrices in tiles small enough to live in SRAM. Load a block of queries and a block of keys and values into SRAM, compute that tile's scores, softmax contributions, and partial output entirely on-chip, and never write the tile's `N × N` scores to HBM. Only the final `N × d` output — plus two small per-row statistics, below — ever leaves the chip. Memory for intermediates drops from `O(N²)` to `O(N)`, which is what makes much longer training sequences fit on the same GPU.
+
+There is exactly one mathematical obstacle, and identifying it precisely is the paper's elegance. Softmax is a row-wise reduction: the weight on score `S_ij` is `exp(S_ij) / Σ_k exp(S_ik)`, and the denominator — and the max subtracted for numerical stability — depend on the *entire* row. If you process the row in tiles, you do not know the final max or the final denominator until you have seen the last tile. A naive tiled implementation would have to either store all scores (back to `O(N²)`) or make two passes over `K` and `V` from HBM. Flash attention's answer is to maintain the softmax statistics *online*, rescaling partial results whenever a new tile raises the running maximum. The rescaling identity is simple, exact, and worth deriving once.
+
+## The online softmax, derived
+
+Suppose a row of scores arrives in blocks. After some blocks, keep three running quantities per row: the maximum score seen so far, `m`; the sum of exponentials relative to that max, `ℓ = Σ exp(S_j − m)`; and the unnormalized output accumulator, `O = Σ exp(S_j − m) · V_j`. At the end, the true attention output is `O / ℓ`. Now a new block arrives with its own block maximum `m_block`. The new running max is `m' = max(m, m_block)`. The key observation is that changing the reference max just multiplies every exponential by a known constant:
+
+```text
+exp(S_j − m') = exp(S_j − m) · exp(m − m')
+```
+
+So the old statistics can be corrected in place, without revisiting old scores:
+
+```text
+m' = max(m, m_block)
+ℓ' = exp(m − m') · ℓ  +  Σ_{j in new block} exp(S_j − m')
+O' = exp(m − m') · O  +  Σ_{j in new block} exp(S_j − m') · V_j
+```
+
+That is the entire trick. If the new block contains no score above the old max, `exp(m − m') = 1` and the update is a plain accumulation. If it does raise the max, the old partial sums shrink by exactly the factor that keeps every term on the new scale. A tiny numerical example, one row, scores arriving as `[1, 2]` then `[5]`:
+
+```text
+After block 1:  m = 2,  ℓ = exp(−1) + exp(0) = 0.368 + 1 = 1.368
+Block 2 arrives with score 5:  m' = 5,  rescale factor exp(2 − 5) = exp(−3) ≈ 0.0498
+ℓ' = 0.0498 × 1.368 + exp(0) = 0.068 + 1 = 1.068
+Check directly: exp(1−5) + exp(2−5) + exp(5−5) = 0.018 + 0.050 + 1 = 1.068  ✓
+```
+
+Identical, because it is algebra, not approximation. (The online-softmax recurrence itself predates the paper — Milakov and Gimelshein described it in 2018 for exactly this streaming purpose; Dao et al.'s contribution was recognizing that it unlocks IO-aware tiling for attention, plus the backward-pass idea below.) The same identity is why [RoPE's relative-position geometry](/insights/rope-rotary-position-embedding-explained-math) and flash attention compose without friction: RoPE rotates queries and keys before the kernel ever sees them, and the kernel neither knows nor cares.
+
+## The IO complexity: what tiling buys, in one formula
+
+The paper's analysis counts HBM accesses. Standard attention needs `Θ(N·d + N²)` accesses — the `N²` term is the materialized score and probability matrices. Flash attention, with SRAM of size `M`, needs:
+
+```text
+Standard attention:    Θ(N·d + N²)        HBM accesses
+Flash attention:       Θ(N²·d² / M)      HBM accesses
+```
+
+Read the second line slowly, because it is the result. The traffic is still quadratic in `N` — flash attention does not change attention's asymptotics, and anyone who tells you it makes attention "linear" is selling something. What changes is the constant's structure: traffic now scales as `d²/M` instead of `1` per score. With `d = 128` and SRAM holding on the order of `M ≈ 100,000` elements in the relevant per-block budget (illustrative), `d²/M ≈ 16,384 / 100,000 ≈ 0.16` — roughly six times fewer HBM accesses than the standard `N²` term, before counting that the standard implementation also pays the extra read/write passes. Dao et al. prove this is optimal for a range of SRAM sizes: no exact attention algorithm can move fewer bytes, given the memory hierarchy. That optimality result is why I trust the direction of travel here — subsequent versions (FlashAttention-2's better parallelism and work partitioning, FlashAttention-3's H100-specific asynchrony) squeeze constant factors, but they are all climbing toward a bound the original paper already drew.
+
+The backward pass contains the second idea, and it is the one I cite most often outside ML. Training needs the probability matrix `P` to compute gradients, and storing it is the `O(N²)` memory blow-up. Flash attention stores only the per-row max `m` and denominator `ℓ` — `O(N)` numbers — and *recomputes* each tile of `P` from `Q`, `K`, `V` during the backward pass. Recomputation adds FLOPs. It is faster anyway, because the FLOPs were never the bottleneck; the bytes were. Trading abundant arithmetic for scarce bandwidth is the single most reusable optimization pattern in modern systems work, and it is the same trade behind [speculative decoding's acceptance-rate math](/insights/speculative-decoding-acceptance-rate-speedup-math) — spend cheap parallel compute to avoid expensive serial steps — and behind half the levers in [reducing LLM inference and training cost](/insights/reduce-llm-inference-and-training-cost). The reported results in the paper match the theory: 3× faster training on GPT-2 at sequence length 1K, 2.4× on the Long Range Arena benchmark, 15% end-to-end on BERT-large against the then-current MLPerf record, and — the result that mattered most in practice — longer contexts fitting in memory at all, yielding measurably better models.
+
+## What flash attention does not fix
+
+Three honest limits, because operators get hurt by overgeneralizing this paper. First, the FLOPs are untouched: attention compute remains `O(N²·d)`, so at very long context you eventually become compute-bound and the quadratic term reasserts itself through the other roof. Flash attention moved the wall; it did not remove it. Second, it primarily accelerates *training and prefill* — the phases where many query rows are processed at once and an `N × N` matrix would exist. Single-token *decode* has one query row; there is no big score matrix, and the bottleneck is streaming the [KV cache](/insights/kv-cache-memory-calculation-context-length) from HBM for every generated token, which is a bandwidth problem of a different shape. If your serving latency is decode-dominated, flash attention is not your lever; batching, KV-cache layout, and [quantization](/insights/llm-quantization-int4-vs-int8-math) are. Third, exactness is up to floating-point reduction order: tiled accumulation sums in a different order than the naive kernel, so results differ in the last bits. For training this is noise; for bitwise-reproducibility requirements it is a real, if manageable, consideration.
+
+## The builder's lesson: profile bytes, not FLOPs
+
+When I evaluate an AI system's cost structure — ours included — flash attention is my template for where to look first. The [inference cost per token](/insights/llm-inference-cost-per-token-math) of a model is set less by its parameter count than by how many bytes must move per token and through which memory level; the [GPU cluster sizing](/insights/gpu-cluster-sizing-llm-inference) question is downstream of the same roofline arithmetic I did above. The general method transfers intact to any SaaS system I have run: find the intermediate nobody needs to materialize, find the reduction that supposedly forces you to keep everything and check whether it has an online form, and be willing to recompute rather than store when compute is cheaper than movement. Most "we need a bigger machine" conversations I have been in were, on inspection, "we are writing an `N × N` matrix to slow memory and reading it back" conversations — sometimes literally, usually metaphorically. Dao et al. proved the fix can be exact, optimal, and several times faster. The burden of proof is now on the materialization, not on the tiling.
