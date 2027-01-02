@@ -29,7 +29,7 @@ exists gcloud storage buckets describe "gs://${BUCKET}" --project="${PROJECT}" |
   gcloud storage buckets create "gs://${BUCKET}" --project="${PROJECT}" \
     --location=US --uniform-bucket-level-access
 gcloud storage buckets update "gs://${BUCKET}" --project="${PROJECT}" \
-  --web-main-page-suffix=index.html --public-access-prevention
+  --web-main-page-suffix=index.html --web-error-page=404.html --public-access-prevention
 
 # --- build-source bucket: where `gcloud builds submit` stages source for manual deploys ---
 SRC_BUCKET="${SITE_SRC_BUCKET:-${BUCKET}-build-src}"
@@ -61,6 +61,15 @@ gcloud projects add-iam-policy-binding "${PROJECT}" \
 exists gcloud compute backend-buckets describe "${BACKEND}" --project="${PROJECT}" ||
   gcloud compute backend-buckets create "${BACKEND}" --project="${PROJECT}" \
     --gcs-bucket-name="${BUCKET}" --enable-cdn --cache-mode=CACHE_ALL_STATIC
+gcloud compute backend-buckets update "${BACKEND}" --project="${PROJECT}" \
+  --enable-cdn \
+  --cache-mode=CACHE_ALL_STATIC \
+  --default-ttl=86400 \
+  --client-ttl=31536000 \
+  --max-ttl=31536000 \
+  --compression-mode=AUTOMATIC \
+  --no-negative-caching \
+  --custom-response-header="Strict-Transport-Security: max-age=31536000"
 gcloud storage buckets add-iam-policy-binding "gs://${BUCKET}" --project="${PROJECT}" \
   --member="serviceAccount:${HTTPS_LB_SA}" --role=roles/storage.objectViewer >/dev/null
 
@@ -76,13 +85,82 @@ case ",${CURRENT_CERTS}," in
        --ssl-certificates="${CURRENT_CERTS},${CERT}" ;;
 esac
 
-# --- host rules: route this domain to the new bucket, leave deck untouched ---
-if ! gcloud compute url-maps describe "${URL_MAP}" --project="${PROJECT}" \
-     --format='value(pathMatchers.name)' | grep -q rachitlohani-site; then
-  gcloud compute url-maps add-path-matcher "${URL_MAP}" --project="${PROJECT}" \
-    --path-matcher-name=rachitlohani-site --default-backend-bucket="${BACKEND}" \
-    --new-hosts="${APEX},${WWW}"
-fi
+# --- host rules: route apex to bucket (with clean trailing-slash + case redirects),
+#     301-redirect www -> apex, and leave deck.qubere.ai untouched ----------------
+TMP_URL_MAP="$(mktemp)"
+trap 'rm -f "${TMP_URL_MAP}"' EXIT
+BACKEND_URL="$(gcloud compute backend-buckets describe "${BACKEND}" \
+  --project="${PROJECT}" --format='value(selfLink)')"
+gcloud compute url-maps describe "${URL_MAP}" --project="${PROJECT}" --global --format=json \
+  | python3 -c '
+import json, sys
+
+apex, www, backend_url = sys.argv[1], sys.argv[2], sys.argv[3]
+cfg = json.load(sys.stdin)
+
+managed_matchers = {"rachitlohani-site", "rachitlohani-www-redirect"}
+managed_hosts = {apex, www}
+
+host_rules = [
+    r for r in cfg.get("hostRules", [])
+    if r.get("pathMatcher") not in managed_matchers
+    and not (set(r.get("hosts", [])) & managed_hosts)
+]
+path_matchers = [
+    m for m in cfg.get("pathMatchers", [])
+    if m.get("name") not in managed_matchers
+]
+
+host_rules.extend([
+    {"hosts": [apex], "pathMatcher": "rachitlohani-site"},
+    {"hosts": [www], "pathMatcher": "rachitlohani-www-redirect"},
+])
+
+def redir(paths, target):
+    return {
+        "paths": paths,
+        "urlRedirect": {
+            "pathRedirect": target,
+            "redirectResponseCode": "MOVED_PERMANENTLY_DEFAULT",
+            "stripQuery": False,
+        },
+    }
+
+path_matchers.extend([
+    {
+        "name": "rachitlohani-site",
+        "defaultService": backend_url,
+        "pathRules": [
+            redir(["/about"], "/about/"),
+            redir(["/insights"], "/insights/"),
+            redir(["/books"], "/books/"),
+            redir(["/media"], "/media/"),
+            redir(["/contact"], "/contact/"),
+            redir(["/client/ServiceTitan", "/client/servicetitan", "/client/servicetitan/"], "/client/ServiceTitan/"),
+            redir(["/client/briefing-1"], "/client/briefing-1/"),
+            redir(["/client/briefing-3"], "/client/briefing-3/"),
+        ],
+    },
+    {
+        "name": "rachitlohani-www-redirect",
+        "defaultUrlRedirect": {
+            "hostRedirect": apex,
+            "httpsRedirect": True,
+            "redirectResponseCode": "MOVED_PERMANENTLY_DEFAULT",
+            "stripQuery": False,
+        },
+    },
+])
+
+cfg["hostRules"] = host_rules
+cfg["pathMatchers"] = path_matchers
+for k in ("kind", "selfLink", "id", "creationTimestamp"):
+    cfg.pop(k, None)
+json.dump(cfg, sys.stdout, indent=2)
+' "${APEX}" "${WWW}" "${BACKEND_URL}" > "${TMP_URL_MAP}"
+
+gcloud compute url-maps validate --source="${TMP_URL_MAP}" --project="${PROJECT}" --global --quiet
+gcloud compute url-maps import "${URL_MAP}" --source="${TMP_URL_MAP}" --project="${PROJECT}" --global --quiet
 
 # --- plain http -> https (port 80 on the same IP; forwarding rules 2-5 are not billed separately) ---
 REDIRECT_MAP="rachitlohani-site-http-redirect"
@@ -106,7 +184,11 @@ Next:
   1. ./infra/gcp/trigger.sh        (creates the merge-to-main deploy trigger)
   2. Deploy once and verify before touching DNS:
        curl -sI --resolve ${APEX}:443:${IP} -k https://${APEX}/
-  3. Set DNS (the certificate only issues after these resolve to the load balancer):
+  3. For zero-downtime cutover (recommended when HSTS is active on the old host):
+       Attach a temporary DNS-01 TLS cert covering ${APEX} and ${WWW} to
+       ${HTTPS_PROXY} alongside ${CERT} before flipping DNS, then remove it
+       once ${CERT} becomes ACTIVE.
+  4. Set DNS (preserve existing MX and TXT records for email forwarding):
        ${APEX}.      A      ${IP}
        ${WWW}.  A      ${IP}
 MSG

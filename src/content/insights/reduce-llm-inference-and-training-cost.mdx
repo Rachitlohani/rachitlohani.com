@@ -9,7 +9,7 @@ draft: false
 
 The fastest way to reduce LLM inference cost is rarely a bigger discount negotiation. It is a stack of cheap, slightly ingenious levers — prompt caching, model cascades, quantization, batching, token discipline — each of which shaves a factor, and factors multiply. The same is true on the training side: LoRA instead of full fine-tuning, data pruning instead of more data, spot capacity instead of on-demand. This is the playbook we work from at Qubere, with the math for each lever and the risk that comes with it.
 
-One framing note: the saving ranges below are typical ranges from published practice, and the worked examples use illustrative numbers, shaped like what we see, to make the mechanics concrete. Your mileage depends on workload shape. I have written separately about [the physics of cost per token](/insights/llm-inference-cost-per-token-math), [our multi-provider router](/insights/llm-router-multi-provider-cost-optimization), and [sizing the cluster itself](/insights/gpu-cluster-sizing-llm-inference). This essay is the lever list.
+One framing note: the saving ranges below are typical ranges from published practice, and the worked examples use illustrative numbers, shaped like what we see, to make the mechanics concrete. Your mileage depends on workload shape. I have written separately about [the physics of cost per token](/insights/llm-inference-cost-per-token-math/), [our multi-provider router](/insights/llm-router-multi-provider-cost-optimization/), and [sizing the cluster itself](/insights/gpu-cluster-sizing-llm-inference/). This essay is the lever list.
 
 ## How do you reduce LLM inference cost without losing quality?
 
@@ -45,7 +45,7 @@ Route every task to a small, fast model first. Escalate to the frontier model on
 E[cost] = cost_small + P(escalate) x cost_frontier
 ```
 
-Worked example, illustrative: frontier model $0.05 per task, small model $0.004, escalation rate 15%. Expected cost = 0.004 + 0.15 x 0.05 = $0.0115 per task — a 77% saving against frontier-everything, at quality close to the frontier model if the escalation signal is honest. The whole game is the signal. A cascade with a bad confidence estimate is just a small model with extra steps. This is the single-task version of the routing logic in [our router case study](/insights/llm-router-multi-provider-cost-optimization): score on expected cost per correct decision, not cost per token.
+Worked example, illustrative: frontier model $0.05 per task, small model $0.004, escalation rate 15%. Expected cost = 0.004 + 0.15 x 0.05 = $0.0115 per task — a 77% saving against frontier-everything, at quality close to the frontier model if the escalation signal is honest. The whole game is the signal. A cascade with a bad confidence estimate is just a small model with extra steps. This is the single-task version of the routing logic in [our router case study](/insights/llm-router-multi-provider-cost-optimization/): score on expected cost per correct decision, not cost per token.
 
 ### 3. Distillation: bake the frontier model into a small one
 
@@ -69,7 +69,7 @@ Output tokens usually cost 3–5x input tokens, so constrain them: structured ou
 
 ### 8. Right-size replicas, respect headroom
 
-Utilization is a cost lever with a cliff. Queueing wait scales like rho / (1 − rho): at 70% utilization the multiplier is about 2.3, at 90% it is 9, at 95% it is 19. Running hotter saves GPUs and destroys p99. The cheap-and-ingenious answer is autoscaling replicas on queue depth, not CPU, plus separating interactive and batch pools so a backfill never queues behind a user. I worked through the sizing arithmetic in [the GPU cluster essay](/insights/gpu-cluster-sizing-llm-inference).
+Utilization is a cost lever with a cliff. Queueing wait scales like rho / (1 − rho): at 70% utilization the multiplier is about 2.3, at 90% it is 9, at 95% it is 19. Running hotter saves GPUs and destroys p99. The cheap-and-ingenious answer is autoscaling replicas on queue depth, not CPU, plus separating interactive and batch pools so a backfill never queues behind a user. I worked through the sizing arithmetic in [the GPU cluster essay](/insights/gpu-cluster-sizing-llm-inference/).
 
 ## How do you make LLM training cheaper?
 

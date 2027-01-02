@@ -44,7 +44,7 @@ Margin of error    Tasks needed
 ±1 point           ~4,898
 ```
 
-Notice the cruelty of the square: halving the margin costs four times the tasks. Going from "roughly right" to "precisely right" is not a linear budget decision. This is also why eval design is an economics problem, not just a statistics problem — the same discipline I applied to [LLM inference cost per token](/insights/llm-inference-cost-per-token-math) applies here, because every eval task is inference you pay for, plus grading you pay for, plus the human review you pay for when the grader is unsure.
+Notice the cruelty of the square: halving the margin costs four times the tasks. Going from "roughly right" to "precisely right" is not a linear budget decision. This is also why eval design is an economics problem, not just a statistics problem — the same discipline I applied to [LLM inference cost per token](/insights/llm-inference-cost-per-token-math/) applies here, because every eval task is inference you pay for, plus grading you pay for, plus the human review you pay for when the grader is unsure.
 
 ## How many tasks to detect a real 3-point improvement?
 
@@ -74,7 +74,7 @@ Less than half the unpaired requirement — and that is with a fairly noisy 11% 
 
 Two practical consequences follow. First, always store per-task outcomes, not just aggregate scores; without them, pairing is impossible after the fact. Second, report the discordant counts, not just the delta. "88 vs. 85, on 1,000 shared tasks, with 70 gains and 40 regressions" is a claim a reader can evaluate. "Up three points" is marketing.
 
-This is also how I think about routing decisions. When we move traffic between models — the subject of [our LLM router and multi-provider cost optimization](/insights/llm-router-multi-provider-cost-optimization) — the question is never just which model scored higher in the abstract. It is whether, on the same work, one model's gains over another exceed its regressions by enough, on enough tasks, to justify the cost and latency difference. Paired outcomes are the unit of evidence; aggregate leaderboards are not.
+This is also how I think about routing decisions. When we move traffic between models — the subject of [our LLM router and multi-provider cost optimization](/insights/llm-router-multi-provider-cost-optimization/) — the question is never just which model scored higher in the abstract. It is whether, on the same work, one model's gains over another exceed its regressions by enough, on enough tasks, to justify the cost and latency difference. Paired outcomes are the unit of evidence; aggregate leaderboards are not.
 
 ## Pass@k is not reliability: the metric your users feel
 
@@ -118,4 +118,4 @@ The design I keep coming back to, for agent work where errors are expensive, loo
 
 None of this requires exotic statistics. Wilson intervals date to 1927 and McNemar's test to 1947; both predate the transformer by generations. What it requires is deciding, before the run, what difference would change your decision, and then sizing the eval to see that difference — or admitting it cannot, and deciding on other grounds with eyes open. The teams that get AI agents into production and keep them there are rarely the ones with the cleverest prompts. They are the ones who know which of their numbers are measurements and which are rumors, and who refuse to ship on the rumors.
 
-If you want the broader context for how I think about building these systems, my [background and current work](/about) is the short version. The long version is this series: the math, shown, one decision at a time.
+If you want the broader context for how I think about building these systems, my [background and current work](/about/) is the short version. The long version is this series: the math, shown, one decision at a time.

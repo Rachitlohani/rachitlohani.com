@@ -65,7 +65,8 @@ export const mediumPosts = [
 The site is static and is hosted on Google Cloud Storage behind the shared HTTPS load balancer in the `qubere-demo` GCP project.
 
 - **Deploys:** every merge to `main` runs `cloudbuild.yaml` (via the `rachitlohani-site-deploy` Cloud Build trigger): `npm ci && npm run build`, sync `dist/` to the bucket, invalidate the CDN. It is independent of the Qubere app pipelines.
-- **One-time setup:** `infra/gcp/provision.sh` (bucket, backend bucket, certificate, host rules, http→https redirect, deploy service account), then `infra/gcp/trigger.sh`. Both are idempotent. See the comments at the top of each for prerequisites.
+- **One-time setup:** `infra/gcp/provision.sh` (bucket with `404.html` error page, CDN-enabled backend bucket with Brotli/gzip compression and HSTS, managed certificate, `www` → apex redirect and trailing-slash host rules, http→https redirect, deploy service account), then `infra/gcp/trigger.sh`. Both are idempotent. See the comments at the top of each for prerequisites.
+- **DNS cutover:** Because Netlify sends a 1-year HSTS header and classic Google-managed certs only issue after DNS points to `136.68.246.166`, attach a temporary DNS-01 cert to `qubere-sales-deck-https-proxy` alongside `rachitlohani-site-cert` before flipping DNS (and keep existing `MX` and `TXT` records intact). Remove the temporary cert once `rachitlohani-site-cert` is `ACTIVE`.
 - **Manual deploy:** `gcloud builds submit . --project=qubere-demo --config=cloudbuild.yaml --substitutions=_SITE_BUCKET=qubere-demo-rachitlohani-site --gcs-source-staging-dir=gs://qubere-demo-rachitlohani-site-build-src/source --service-account=projects/qubere-demo/serviceAccounts/rachitlohani-site-deployer@qubere-demo.iam.gserviceaccount.com` (stages source in a dedicated bucket, not the shared Cloud Build one).
 
 ## Troubleshooting
