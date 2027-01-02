@@ -1,0 +1,28 @@
+---
+import BaseLayout from "../layouts/BaseLayout.astro";
+import Nav from "../components/Nav.astro";
+import Footer from "../components/Footer.astro";
+
+const title = "Page Not Found — Rachit Lohani";
+const description = "The requested page could not be found.";
+---
+<BaseLayout title={title} description={description} noindex={true}>
+  <div class="page">
+    <Nav />
+    <main class="content">
+      <header class="content-header">
+        <p class="eyebrow">404</p>
+        <h1>Page not found.</h1>
+        <p class="lead">The page you’re looking for doesn’t exist or may have moved.</p>
+      </header>
+
+      <section class="content-block">
+        <div class="cta-row">
+          <a class="button" href="/">Back to home</a>
+          <a class="button ghost" href="/insights/">Browse insights</a>
+        </div>
+      </section>
+    </main>
+    <Footer />
+  </div>
+</BaseLayout>

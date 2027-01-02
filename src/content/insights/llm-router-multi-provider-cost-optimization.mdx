@@ -17,7 +17,7 @@ This is a case study of how the router works: the scoring math, the two-level ro
 
 Because no single provider wins on all four signals at once, and the winner changes by task type and over time.
 
-Our workloads are document-heavy: commercial invoices, packing lists, tariff text, agency messages in; short, structured, must-be-right decisions out. That shape — long-in, short-out — is exactly where per-token pricing misleads, which I worked through in [LLM inference cost per token: the math that decides your AI margins](/insights/llm-inference-cost-per-token-math). A model that is cheapest per token can be the most expensive per correct decision if it needs more retries, emits more tokens, or gets corrected by a human more often. A frontier model can be worth every cent on a hard classification and pure waste on extracting a date from a clean invoice.
+Our workloads are document-heavy: commercial invoices, packing lists, tariff text, agency messages in; short, structured, must-be-right decisions out. That shape — long-in, short-out — is exactly where per-token pricing misleads, which I worked through in [LLM inference cost per token: the math that decides your AI margins](/insights/llm-inference-cost-per-token-math/). A model that is cheapest per token can be the most expensive per correct decision if it needs more retries, emits more tokens, or gets corrected by a human more often. A frontier model can be worth every cent on a hard classification and pure waste on extracting a date from a clean invoice.
 
 Providers also move under you. Prices change. Models get silently updated. Latency profiles shift with their capacity. A hard-coded model choice is a bet that today's leaderboard holds for a year. A router turns that bet into a measurement problem, and measurement problems are solvable.
 
@@ -146,4 +146,4 @@ Three things. First, per-document difficulty prediction good enough to route bef
 
 The broader lesson for anyone building AI into a SaaS product: model selection is not a decision, it is a control loop. Write down what a correction costs you, score expected cost per correct decision instead of cost per token, explore enough to keep learning, and let the traffic follow the evidence. Last week the evidence pointed at Google, and our blended cost fell 20% because we listened. Next month it may point somewhere else. The router will know before we do, and that is exactly what it is for.
 
-More on how I think about building AI systems is on the [about page](/about).
+More on how I think about building AI systems is on the [about page](/about/).

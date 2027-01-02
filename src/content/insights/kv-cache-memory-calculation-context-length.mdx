@@ -35,7 +35,7 @@ Four inputs: layer count, number of KV heads (not query heads — the distinctio
 
 Read that last line again. One request, at the advertised maximum context, carries 40 GiB of cache — half an 80 GB H100, before weights, activations, or fragmentation. The weights themselves are 140 GB in bf16, so this model is already sharded across GPUs; the cache shards with it, but the ratio is what matters: at long context, cache memory rivals weight memory, and unlike weights it is not shared between requests. Every concurrent user brings their own.
 
-A smaller model softens the constants, not the shape. An 8B-class model (32 layers, 8 KV heads, head_dim 128) costs 128 KiB per token, so a 32K request holds 4 GiB of cache. Put it on one 80 GB GPU: roughly 16 GB of bf16 weights leaves, say, 56 GiB of usable cache budget after activations and overhead, which is 14 concurrent 32K requests. That number — not the context window on the model card — is your concurrency ceiling, and it falls linearly as context grows. This is the same tokens-not-requests discipline I applied in [GPU cluster sizing for LLM inference](/insights/gpu-cluster-sizing-llm-inference): requests are not a unit of capacity; tokens times concurrency is.
+A smaller model softens the constants, not the shape. An 8B-class model (32 layers, 8 KV heads, head_dim 128) costs 128 KiB per token, so a 32K request holds 4 GiB of cache. Put it on one 80 GB GPU: roughly 16 GB of bf16 weights leaves, say, 56 GiB of usable cache budget after activations and overhead, which is 14 concurrent 32K requests. That number — not the context window on the model card — is your concurrency ceiling, and it falls linearly as context grows. This is the same tokens-not-requests discipline I applied in [GPU cluster sizing for LLM inference](/insights/gpu-cluster-sizing-llm-inference/): requests are not a unit of capacity; tokens times concurrency is.
 
 ## How does attention scale with context length in compute?
 
@@ -54,7 +54,7 @@ n = 32K:   attention  2,815 TFLOPs   linear  4,588 TFLOPs   ratio 0.61
 n = 128K:  attention 45,036 TFLOPs   linear 18,350 TFLOPs   ratio 2.45
 ```
 
-Set the two expressions equal and solve for the crossover: n = N_params / (2 x d_model x layers) ≈ 53,000 tokens for this model. Below ~50K context, prefill is mostly the linear term everyone budgets for. Above it, attention itself is the majority of your prefill compute, and every doubling of context quadruples that term. A team that load-tested at 8K and extrapolates linearly to 128K underestimates prefill cost by roughly a factor of three — and prefill cost is latency your user feels before the first token, plus money, per the arithmetic in [LLM inference cost per token](/insights/llm-inference-cost-per-token-math).
+Set the two expressions equal and solve for the crossover: n = N_params / (2 x d_model x layers) ≈ 53,000 tokens for this model. Below ~50K context, prefill is mostly the linear term everyone budgets for. Above it, attention itself is the majority of your prefill compute, and every doubling of context quadruples that term. A team that load-tested at 8K and extrapolates linearly to 128K underestimates prefill cost by roughly a factor of three — and prefill cost is latency your user feels before the first token, plus money, per the arithmetic in [LLM inference cost per token](/insights/llm-inference-cost-per-token-math/).
 
 Two honest caveats. Causal masking halves the attention term in principle (each token attends only to its past), and good kernels exploit that; the ratios above are the unmasked upper bound, so treat the crossover as order-of-magnitude, not a cliff edge. And sliding-window or sparse attention changes the exponent by construction — at the price of the model literally not seeing the full context you paid to store.
 
@@ -89,7 +89,7 @@ Notice the pattern: architecture shrinks the constant, kernels shrink the traffi
 
 The practical implications I take from this math, building retrieval-heavy products:
 
-First, treat context length as a priced resource with a convex cost curve, not a free buffer. The marginal token at 100K context costs more — in cache memory, in prefill compute, in decode bandwidth — than the marginal token at 4K. Retrieval that puts the right 4K in front of the model beats dumping 100K and hoping, on cost and usually on quality too; that is the same conclusion the [RAG chunking strategy math](/insights/rag-chunking-strategy-math) reaches from the recall side.
+First, treat context length as a priced resource with a convex cost curve, not a free buffer. The marginal token at 100K context costs more — in cache memory, in prefill compute, in decode bandwidth — than the marginal token at 4K. Retrieval that puts the right 4K in front of the model beats dumping 100K and hoping, on cost and usually on quality too; that is the same conclusion the [RAG chunking strategy math](/insights/rag-chunking-strategy-math/) reaches from the recall side.
 
 Second, when evaluating a model, read the KV head count before the parameter count. Two models with identical parameter counts can differ 4x in cache per token, which is a 4x difference in concurrency at fixed context. The config file is a pricing document.
 
